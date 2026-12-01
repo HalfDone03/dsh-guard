@@ -1,0 +1,17 @@
+# 备份文件（历史备份，不发布）
+*.bak
+*.bak-*
+*.disabled
+*.lnk
+
+# 运行时产物
+node_modules/
+.pnpm-store/
+*.log
+*.tmp
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

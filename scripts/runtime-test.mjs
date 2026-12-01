@@ -1,0 +1,131 @@
+/**
+ * dsh-guard runtime test —— 用真实 PowerShell 子进程验证 runAndReport 的行为：
+ *   · 脚本 exit 0 但报告故障 → 记为 fault 并写摘要
+ *   · 脚本非 0 退出 → 记为失败并带退出码
+ *   · 并发调用 → 第二次直接跳过
+ *   · 长时间无输出 → idle 超时杀掉
+ *   · 超过硬超时 → timedOut 杀掉
+ *
+ * 运行：node scripts/runtime-test.mjs
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runAndReport } from "../index.js";
+
+const home = mkdtempSync(join(tmpdir(), "dsh-guard-runtime-"));
+process.env.DSH_HOME = home;
+
+const ctx = {
+	logger: { info() {}, warn() {}, error() {}, debug() {} },
+	get: () => undefined,
+	effect: (fn) => fn(),
+};
+
+/**
+ * 生成一份测试配置。
+ * @param {string} script 守护脚本路径
+ * @param {Record<string, unknown>} extra 覆盖项
+ * @returns {object} 配置
+ */
+function cfg(script, extra = {}) {
+	return {
+		guardScript: script,
+		backupRoot: join(home, "backup"),
+		timeoutMinutes: 10,
+		idleTimeoutMinutes: 3,
+		notifyOnError: true,
+		notifyOnFault: true,
+		...extra,
+	};
+}
+
+/**
+ * 写一个临时 PowerShell 脚本。
+ * @param {string} name 文件名
+ * @param {string} body 内容
+ * @returns {string} 路径
+ */
+function ps(name, body) {
+	const p = join(home, name);
+	writeFileSync(p, body, "utf8");
+	return p;
+}
+
+const statusPath = join(home, "logs", "dsh-guard-status.json");
+const logPath = join(home, "logs", "dsh-guard.log");
+
+/**
+ * 读取状态文件。
+ * @returns {any} 状态
+ */
+function status() {
+	return JSON.parse(readFileSync(statusPath, "utf8"));
+}
+
+let passed = 0;
+async function check(name, fn) {
+	try {
+		await fn();
+		passed++;
+		console.log(`  ✓ ${name}`);
+	} catch (err) {
+		console.error(`  ✗ ${name}: ${err.message}`);
+		process.exitCode = 1;
+	}
+}
+
+console.log("dsh-guard runtime");
+
+await check("exit 0 但报告故障 → fault", async () => {
+	const script = ps("fault.ps1", 'Write-Host "[ERR] 看门狗：检测到故障"\nWrite-Host "1 个会话文件损坏或截断"\nexit 0\n');
+	await runAndReport(ctx, cfg(script), "Watch");
+	const run = status().runs.Watch;
+	assert.equal(run.ok, true);
+	assert.equal(run.fault, true);
+	assert.match(run.summary, /检测到故障/);
+	assert.match(run.summary, /损坏或截断/);
+	assert.equal(run.reason, "timer");
+	assert.match(readFileSync(logPath, "utf8"), /Watch 完成但发现异常/);
+});
+
+await check("非 0 退出 → 失败并带退出码", async () => {
+	const script = ps("fail.ps1", 'Write-Error "boom"\nexit 3\n');
+	await runAndReport(ctx, cfg(script), "Verify");
+	const run = status().runs.Verify;
+	assert.equal(run.ok, false);
+	assert.equal(run.code, 3);
+	assert.match(readFileSync(logPath, "utf8"), /Verify 失败/);
+});
+
+await check("并发调用 → 第二次跳过", async () => {
+	const script = ps("slow.ps1", 'Start-Sleep -Seconds 5\nWrite-Host "done"\nexit 0\n');
+	const first = runAndReport(ctx, cfg(script, { timeoutMinutes: 1, idleTimeoutMinutes: 1 }), "Snapshot");
+	await runAndReport(ctx, cfg(script), "Watch");
+	assert.match(readFileSync(logPath, "utf8"), /Watch 跳过/);
+	await first;
+	const run = status().runs.Snapshot;
+	assert.equal(run.ok, true);
+});
+
+await check("长时间无输出 → idle 超时", async () => {
+	const script = ps("silent.ps1", 'Start-Sleep -Seconds 8\nexit 0\n');
+	await runAndReport(ctx, cfg(script, { timeoutMinutes: 1, idleTimeoutMinutes: 0.05 }), "Watch");
+	const run = status().runs.Watch;
+	assert.equal(run.ok, false);
+	assert.equal(run.idleTimedOut, true);
+	assert.equal(run.timedOut, true);
+});
+
+await check("超过硬超时 → timedOut", async () => {
+	const script = ps("silent2.ps1", 'Start-Sleep -Seconds 8\nexit 0\n');
+	await runAndReport(ctx, cfg(script, { timeoutMinutes: 0.05, idleTimeoutMinutes: 1 }), "Verify");
+	const run = status().runs.Verify;
+	assert.equal(run.ok, false);
+	assert.equal(run.timedOut, true);
+	assert.equal(run.idleTimedOut, false);
+});
+
+rmSync(home, { recursive: true, force: true });
+console.log(`\n${passed} 项通过`);

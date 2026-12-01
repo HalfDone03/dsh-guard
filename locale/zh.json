@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH 自救守护",
+    "description": "在 DSH 进程内定时给 .dsh 状态打快照、检测批量清零并体检配置完整性，全程不弹 PowerShell 窗口；并发互斥、双层超时、故障感知与状态心跳。",
+    "detail": "docs/DETAIL.md"
+  }
+}

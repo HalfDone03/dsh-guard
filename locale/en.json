@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH guard",
+    "description": "Runs scheduled .dsh snapshots, bulk-zero detection and config health checks inside the DSH process, with no PowerShell windows. Includes concurrency locking, dual timeouts, fault detection and a status heartbeat.",
+    "detail": "docs/DETAIL.md"
+  }
+}

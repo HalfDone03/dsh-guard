@@ -1,0 +1,50 @@
+# dsh-guard bundle patch.
+#
+# 挂载 Host 侧守护插件。它只做「按时调用」：真正的快照/检测/体检/清理逻辑在
+# 插件包自带的 scripts/dsh-guard.ps1 里，插件通过 spawn + windowsHide 调用，
+# 所以不会像计划任务那样每 10 分钟闪一个 PowerShell 窗口。
+#
+# 下面所有路径都用插件的可移植默认值；用户可在 profile 覆盖层按 id 覆盖：
+#
+#   - id: guard
+#     config:
+#       watchMinutes: 15
+#       backupRoot: 'D:\我的备份\dsh'
+#
+- insert:
+    - id: guard
+      name: 'dsh-guard'
+      config:
+        enabled: true
+        # 守护脚本：默认用插件包内自带的 scripts/dsh-guard.ps1（不用改）
+        # 只有想用外部脚本时才覆盖 guardScript
+        # guardScript: ''
+        # 快照根目录：默认 ~/.dsh/guard-backup
+        # 想沿用旧目录或自定义位置时在这里覆盖（Windows 路径用单引号）
+        # backupRoot: ''
+        # 每 2 小时快照一次（带完整性闸门：剔 0 字节、验 JSON、验 zstd 魔数）
+        snapshotMinutes: 120
+        # 每 10 分钟检测一次批量清零
+        watchMinutes: 10
+        # 每 30 分钟体检一次配置完整性
+        verifyMinutes: 30
+        # 每 12 小时清理一次多余快照（按份数 + 可选按天数）
+        pruneMinutes: 720
+        # DSH 启动后先跑一次体检，确认当前状态
+        runOnStart: true
+        # 单次调用的硬超时（分钟），超时视为失败并 taskkill 整个进程树
+        timeoutMinutes: 10
+        # 多久没有新输出就判定脚本卡住并结束（分钟）。回滚期间自动豁免
+        idleTimeoutMinutes: 3
+        # 插件日志超过多少字节后轮转为 .1（默认 2 MB）
+        logMaxBytes: 2097152
+        # 调用失败（退出码非 0 / 超时）时通过 dsh-nudge 弹卡片提醒
+        notifyOnError: true
+        # 脚本报告发现异常（隔离会话 / 触发回滚）时弹卡片提醒，即使退出码是 0
+        notifyOnFault: true
+        # 清理时保留最新 40 份自动快照（每 2 小时一份，约 3.3 天）
+        keepAutoSnapshots: 40
+        # 清理时保留最新 20 份手动/故障现场快照；0 表示全删
+        keepManualSnapshots: 20
+        # 额外删除超过多少天的快照；0 表示不按天淘汰，只按份数
+        pruneOlderThanDays: 0

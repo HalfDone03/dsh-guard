@@ -1,0 +1,72 @@
+{
+  "name": "dsh-guard",
+  "version": "1.2.0",
+  "type": "module",
+  "private": false,
+  "description": "DSH Guard · 自救守护：定时快照 .dsh 状态、检测批量清零、体检配置完整性、清理多余快照。进程内调度 + 并发互斥 + 双层超时 + 故障感知，全程不弹 PowerShell 窗口。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek",
+    "harness",
+    "guard",
+    "backup",
+    "snapshot",
+    "prune",
+    "守护",
+    "快照",
+    "自救"
+  ],
+  "license": "MIT",
+  "author": "YOUR_NAME <you@example.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YOUR_USERNAME/dsh-guard.git"
+  },
+  "homepage": "https://github.com/YOUR_USERNAME/dsh-guard#readme",
+  "bugs": {
+    "url": "https://github.com/YOUR_USERNAME/dsh-guard/issues"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "scripts",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "launch.vbs"
+  ],
+  "engines": {
+    "node": ">=20.3.0",
+    "dsh": ">=0.2.1-rc.2"
+  },
+  "os": [
+    "win32"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "check": "node --check index.js",
+    "selftest": "node scripts/selftest.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "runtime-test": "node scripts/runtime-test.mjs",
+    "prune-test": "node scripts/prune-test.mjs",
+    "test": "node --check index.js && node scripts/selftest.mjs && node scripts/smoke.mjs && node scripts/runtime-test.mjs && node scripts/prune-test.mjs"
+  }
+}
