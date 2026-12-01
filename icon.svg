@@ -1,6 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
-  <path d="M18 3.5 29 8v9.2c0 7.1-4.4 12.4-11 15.3-6.6-2.9-11-8.2-11-15.3V8l11-4.5Z" fill="#2E7D5B" stroke="#1F5C42" stroke-width="1.6"/>
-  <path d="M18 8.8v13.4" stroke="#F2FBF6" stroke-width="2.4" stroke-linecap="round"/>
-  <path d="M12.4 15.6 18 21.2l5.6-5.6" stroke="#F2FBF6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="18" cy="9" r="1.5" fill="#A8E6C5"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="DSH Guard">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2DD4BF"/>
+      <stop offset="1" stop-color="#0F766E"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="32" y1="13" x2="32" y2="53" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DCFCE7"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <path d="M32 12.5 50 19.5v12.8c0 10.4-7.4 17.8-18 21.2-10.6-3.4-18-10.8-18-21.2V19.5l18-7Z" fill="url(#shield)"/>
+  <circle cx="32" cy="32" r="10.5" stroke="#0F766E" stroke-width="3"/>
+  <path d="M27.5 27.5 32 32l6-7" stroke="#0F766E" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

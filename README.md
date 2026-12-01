@@ -21,7 +21,7 @@
 在 DSH 里执行（把地址换成你的仓库）：
 
 ```
-dsh plugin --profile desktop add github:YOUR_USERNAME/dsh-guard
+dsh plugin --profile desktop add github:HalfDone03/dsh-guard
 ```
 
 或在插件市场 → Discover → Index sources 添加你的仓库 `index.json`。
@@ -108,13 +108,11 @@ powershell -ExecutionPolicy Bypass -File "scripts\dsh-guard.ps1" -Mode Verify -B
 powershell -ExecutionPolicy Bypass -File "scripts\dsh-guard.ps1" -Mode Restore -BackupRoot "%USERPROFILE%\.dsh\guard-backup"
 ```
 
-## 发布前检查清单（维护者）
+## 维护者检查清单
 
-本仓库路径均为占位符，发布前请替换：
-
-1. `package.json`：`author`、`repository.url`、`homepage`、`bugs.url` 中的 `YOUR_USERNAME` / `YOUR_NAME`
-2. 确认 `npm pack` 产物含 `scripts/dsh-guard.ps1`
-3. `dsh plugin --profile desktop add github:<你的用户名>/dsh-guard` 实测安装
+1. `package.json` 的 `repository` / `homepage` / `bugs` 指向 `HalfDone03/dsh-guard`（已就位）
+2. `npm pack` 产物含 `scripts/dsh-guard.ps1`
+3. `dsh plugin --profile desktop add github:HalfDone03/dsh-guard` 实测安装
 
 ## 回退
 

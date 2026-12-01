@@ -18,14 +18,14 @@
     "自救"
   ],
   "license": "MIT",
-  "author": "YOUR_NAME <you@example.com>",
+  "author": "HalfDone03 <noreply@github.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/YOUR_USERNAME/dsh-guard.git"
+    "url": "git+https://github.com/HalfDone03/dsh-guard.git"
   },
-  "homepage": "https://github.com/YOUR_USERNAME/dsh-guard#readme",
+  "homepage": "https://github.com/HalfDone03/dsh-guard#readme",
   "bugs": {
-    "url": "https://github.com/YOUR_USERNAME/dsh-guard/issues"
+    "url": "https://github.com/HalfDone03/dsh-guard/issues"
   },
   "main": "./index.js",
   "exports": {
