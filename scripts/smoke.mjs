@@ -1,7 +1,7 @@
 /**
  * dsh-guard smoke test —— 用假 cordis ctx 验证 apply() 的接线：
  *   · enabled=false 时不注册任何定时器
- *   · 正常启用时注册 1 个启动体检 + 3 个周期任务
+ *   · 正常启用时注册 1 个启动体检 + 4 个周期任务（Snapshot/Watch/Verify/Prune）
  *   · 状态文件写入 nextRuns / version / pendingRestore
  *   · 日志超过阈值自动轮转成 .1
  *   · 所有定时器都能被 ctx.effect 的 disposer 清掉（不留悬挂句柄）
@@ -74,15 +74,16 @@ check("enabled=false 不注册定时器", () => {
 	assert.equal(effects.length, 0);
 });
 
-check("正常启用注册 4 个定时器", () => {
+check("正常启用注册 5 个定时器", () => {
 	const { ctx, effects, logLines } = fakeCtx();
 	apply(ctx, { guardScript: "C:\\definitely-missing\\dsh-guard.ps1", backupRoot });
-	assert.equal(effects.length, 4);
+	assert.equal(effects.length, 5);
 	const labels = effects.map((e) => e.label).join(",");
 	assert.match(labels, /startup verify/);
 	assert.match(labels, /Snapshot/);
 	assert.match(labels, /Watch/);
 	assert.match(labels, /Verify/);
+	assert.match(labels, /Prune/);
 	assert.ok(logLines.some((l) => l.includes("守护已启动")), "应记录启动日志");
 	for (const e of effects) e.dispose?.();
 });
@@ -90,16 +91,17 @@ check("正常启用注册 4 个定时器", () => {
 check("状态文件可读且含版本/下次运行", () => {
 	assert.ok(existsSync(statusPath), "状态文件应存在");
 	const s = status();
-	assert.equal(s.version, "1.1.0");
+	assert.equal(s.version, "1.2.0");
 	assert.ok(s.nextRuns.Watch, "应有 Watch 的下次运行时间");
 	assert.ok(s.nextRuns.Snapshot, "应有 Snapshot 的下次运行时间");
 	assert.ok(s.nextRuns.Verify, "应有 Verify 的下次运行时间");
+	assert.ok(s.nextRuns.Prune, "应有 Prune 的下次运行时间");
 	assert.equal(s.busy, null);
 });
 
 check("日志文件已写入启动行", () => {
 	assert.ok(existsSync(logPath), "日志文件应存在");
-	assert.match(readFileSync(logPath, "utf8"), /守护启动 v1\.1\.0/);
+	assert.match(readFileSync(logPath, "utf8"), /守护启动 v1\.2\.0/);
 });
 
 check("pending-restore.json 会被识别", () => {

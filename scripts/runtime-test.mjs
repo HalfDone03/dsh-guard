@@ -5,6 +5,7 @@
  *   · 并发调用 → 第二次直接跳过
  *   · 长时间无输出 → idle 超时杀掉
  *   · 超过硬超时 → timedOut 杀掉
+ *   · Prune 模式 → 正确传 -BackupRoot 与保留策略参数
  *
  * 运行：node scripts/runtime-test.mjs
  */
@@ -125,6 +126,29 @@ await check("超过硬超时 → timedOut", async () => {
 	assert.equal(run.ok, false);
 	assert.equal(run.timedOut, true);
 	assert.equal(run.idleTimedOut, false);
+});
+
+await check("Prune 模式正确传 -BackupRoot 与保留策略参数", async () => {
+	// 假脚本回显收到的参数；带 [ERR] 让 summary 记录参数值
+	const script = ps("echo.ps1",
+		'param([string]$Mode,[string]$BackupRoot,[int]$KeepAuto,[int]$KeepManual,[int]$OlderThanDays,[switch]$Auto)\n' +
+		'Write-Host "[ERR] 会话异常 MODE=$Mode ROOT=$BackupRoot KA=$KeepAuto KM=$KeepManual OD=$OlderThanDays AUTO=$Auto"\n' +
+		'exit 0\n');
+	const root = join(home, "my-backup");
+	await runAndReport(ctx, cfg(script, {
+		backupRoot: root,
+		keepAutoSnapshots: 7,
+		keepManualSnapshots: 3,
+		pruneOlderThanDays: 9,
+	}), "Prune");
+	const run = status().runs.Prune;
+	assert.equal(run.ok, true);
+	assert.equal(run.fault, true);
+	assert.match(run.summary, /MODE=Prune/);
+	assert.match(run.summary, /KA=7/);
+	assert.match(run.summary, /KM=3/);
+	assert.match(run.summary, /OD=9/);
+	assert.ok(run.summary.includes(root), "应把 -BackupRoot 传给脚本");
 });
 
 rmSync(home, { recursive: true, force: true });

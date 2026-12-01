@@ -1,0 +1,12 @@
+# 历史备份文件不发布
+*.bak
+*.bak-*
+*.disabled
+*.lnk
+
+# 运行时产物
+node_modules/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

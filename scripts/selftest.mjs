@@ -3,6 +3,8 @@
  * 运行：node scripts/selftest.mjs
  */
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { hasFault, normalizeConfig, summarize } from "../index.js";
 
 let passed = 0;
@@ -28,7 +30,12 @@ check("默认值正确", () => {
 	assert.equal(c.timeoutMinutes, 10);
 	assert.equal(c.idleTimeoutMinutes, 3);
 	assert.equal(c.logMaxBytes, 2 * 1024 * 1024);
-	assert.equal(c.backupRoot, "D:\\DSH-data\\backup");
+	assert.equal(c.backupRoot, join(homedir(), ".dsh", "guard-backup"));
+	assert.ok(c.guardScript.endsWith(join("scripts", "dsh-guard.ps1")), "默认脚本应指向包内 ps1");
+	assert.equal(c.pruneMinutes, 720);
+	assert.equal(c.keepAutoSnapshots, 40);
+	assert.equal(c.keepManualSnapshots, 20);
+	assert.equal(c.pruneOlderThanDays, 0);
 	assert.equal(c.runOnStart, true);
 	assert.equal(c.notifyOnError, true);
 	assert.equal(c.notifyOnFault, true);
@@ -48,6 +55,11 @@ check("数字越界被拒", () => {
 	assert.throws(() => normalizeConfig({ idleTimeoutMinutes: 60 }), /idleTimeoutMinutes/);
 	assert.throws(() => normalizeConfig({ logMaxBytes: 1024 }), /logMaxBytes/);
 	assert.throws(() => normalizeConfig({ logMaxBytes: 999999999 }), /logMaxBytes/);
+	assert.throws(() => normalizeConfig({ pruneMinutes: 10 }), /pruneMinutes/);
+	assert.throws(() => normalizeConfig({ pruneMinutes: 2000 }), /pruneMinutes/);
+	assert.throws(() => normalizeConfig({ keepAutoSnapshots: 0 }), /keepAutoSnapshots/);
+	assert.throws(() => normalizeConfig({ keepManualSnapshots: -1 }), /keepManualSnapshots/);
+	assert.throws(() => normalizeConfig({ pruneOlderThanDays: 400 }), /pruneOlderThanDays/);
 });
 
 check("类型错误被拒", () => {
@@ -62,7 +74,7 @@ check("非对象配置被拒", () => {
 });
 
 check("健康输出不误报故障", () => {
-	const ok = "\n====================================================================\n  DSH 守护脚本  模式=Watch\n====================================================================\n2026-12-02 01:41:43 [INFO] DSH_HOME = C:\\Users\\34943\\.dsh\n";
+	const ok = "\n====================================================================\n  DSH 守护脚本  模式=Watch\n====================================================================\n2026-12-02 01:41:43 [INFO] DSH_HOME = C:\\Users\\tester\\.dsh\n";
 	assert.equal(hasFault(ok), false);
 	assert.equal(hasFault(""), false);
 	assert.equal(hasFault(undefined), false);

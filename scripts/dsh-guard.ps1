@@ -66,6 +66,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# 关键：被 Node/插件通过管道调用时，PowerShell 默认按系统 ANSI(GBK) 输出，
+# Node 按 UTF-8 解码会乱码 —— 插件的"故障感知"靠 stdout 里的中文关键词识别异常，
+# 乱码就直接失效。强制控制台输出 UTF-8，保证插件和日志看到一致文本。
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $BackupRoot) { $BackupRoot = Join-Path $env:USERPROFILE '.dsh\guard-backup' }
 $script:LogFile = Join-Path $BackupRoot 'guard.log'
