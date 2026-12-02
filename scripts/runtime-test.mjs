@@ -151,5 +151,52 @@ await check("Prune 模式正确传 -BackupRoot 与保留策略参数", async () 
 	assert.ok(run.summary.includes(root), "应把 -BackupRoot 传给脚本");
 });
 
+// ---------- C3 回归：Verify 报「没有任何健康快照」必须算 fault ----------
+// 旧 FAULT_RE 不含这句，导致"安全网已经消失"被记成 fault=false（本机实证 10+ 小时无人察觉）。
+await check("Verify 报「没有任何健康快照」→ fault（C3）", async () => {
+	const script = ps("no-snap.ps1",
+		'Write-Host "2026-12-02 19:05:24 [ERR]   没有任何健康快照！立刻跑 -Mode Snapshot"\n' +
+		'Write-Host "@@GUARD:NO-HEALTHY-SNAPSHOT@@"\n' +
+		'exit 0\n');
+	await runAndReport(ctx, cfg(script), "Verify");
+	const run = status().runs.Verify;
+	assert.equal(run.ok, true);
+	assert.equal(run.fault, true, "必须识别为 fault，否则快照丢失无人知晓");
+	assert.match(run.summary, /没有任何健康快照/);
+});
+
+// ---------- C3 回归：纯 ASCII 标记也要能识别（不依赖中文编码） ----------
+await check("ASCII 标记 NO-HEALTHY-SNAPSHOT 单独也能触发 fault（C3）", async () => {
+	const script = ps("ascii-marker.ps1", 'Write-Host "@@GUARD:NO-HEALTHY-SNAPSHOT@@"\nexit 0\n');
+	await runAndReport(ctx, cfg(script), "Watch");
+	const run = status().runs.Watch;
+	assert.equal(run.fault, true, "ASCII 标记必须独立可用，中文乱码时仍要能报警");
+});
+
+// ---------- C2 回归：backupRoot 缺失要能被看见 ----------
+await check("GUARD_BACKUP_ROOT_MISSING → fault（C2）", async () => {
+	const script = ps("root-missing.ps1",
+		'Write-Host "[ERR] GUARD_BACKUP_ROOT_MISSING 快照根目录不存在，已重建"\nexit 0\n');
+	await runAndReport(ctx, cfg(script), "Snapshot");
+	const run = status().runs.Snapshot;
+	assert.equal(run.fault, true, "快照根目录消失必须报警");
+});
+
+// ---------- H1/H2 回归：被挡下的模式要补跑，不能静默丢弃 ----------
+await check("并发挡下的模式会补跑（H2）", async () => {
+	const slow = ps("slow2.ps1", 'Write-Host "done"\nStart-Sleep -Seconds 3\nexit 0\n');
+	// 先占住 inflight
+	const first = runAndReport(ctx, cfg(slow, { timeoutMinutes: 1 }), "Snapshot");
+	// 立刻请求 Watch：此时 inflight 忙，应被排队
+	await runAndReport(ctx, cfg(slow, { timeoutMinutes: 1 }), "Watch");
+	await first;
+	// 等补跑完成
+	await new Promise((r) => setTimeout(r, 6000));
+	const logText = readFileSync(logPath, "utf8");
+	assert.match(logText, /Watch 跳过.*本轮结束后补跑/, "应记下已排队补跑");
+	assert.match(logText, /Watch 补跑/, "应真的补跑了 Watch");
+	assert.ok(status().runs.Watch, "补跑后应有 Watch 运行记录");
+});
+
 rmSync(home, { recursive: true, force: true });
 console.log(`\n${passed} 项通过`);

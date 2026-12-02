@@ -33,12 +33,25 @@ check("默认值正确", () => {
 	assert.equal(c.backupRoot, join(homedir(), ".dsh", "guard-backup"));
 	assert.ok(c.guardScript.endsWith(join("scripts", "dsh-guard.ps1")), "默认脚本应指向包内 ps1");
 	assert.equal(c.pruneMinutes, 720);
-	assert.equal(c.keepAutoSnapshots, 40);
-	assert.equal(c.keepManualSnapshots, 20);
+	assert.equal(c.keepAutoSnapshots, 12);
+	assert.equal(c.keepManualSnapshots, 6);
 	assert.equal(c.pruneOlderThanDays, 0);
 	assert.equal(c.runOnStart, true);
 	assert.equal(c.notifyOnError, true);
 	assert.equal(c.notifyOnFault, true);
+});
+
+check("保留策略不会让备份无限膨胀", () => {
+	// 单份快照约等于 sessions 全量（本机实测 270 MB，且 sessions 已是 zstd，
+	// 没有可再压缩的空间）。默认份数直接决定长期磁盘占用，所以在这里钉死上限：
+	// 40+20 份 ≈ 15.8 GB，对普通机器太重；12+6 份 ≈ 4.9 GB 更合理。
+	const c = normalizeConfig({});
+	const SLOT_MB = 270;
+	const totalMb = (c.keepAutoSnapshots + c.keepManualSnapshots) * SLOT_MB;
+	assert.ok(
+		totalMb <= 8 * 1024,
+		`默认保留 ${c.keepAutoSnapshots}+${c.keepManualSnapshots} 份约 ${(totalMb / 1024).toFixed(1)} GB，超过 8 GB 上限`,
+	);
 });
 
 check("用户覆盖生效", () => {

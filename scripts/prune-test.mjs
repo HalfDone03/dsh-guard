@@ -57,6 +57,18 @@ function runPs(args) {
 	return { status: r.status, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
 }
 
+/** 调用 ps1 的 Snapshot 模式（用临时 DshRoot，避免碰真实 .dsh）。 */
+function runSnapshot(root, dshRoot) {
+	const r = spawnSync("powershell.exe", [
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+		"-File", SCRIPT,
+		"-Mode", "Snapshot",
+		"-BackupRoot", root,
+		"-DshRoot", dshRoot,
+	], { encoding: "utf8", windowsHide: true });
+	return { status: r.status, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
+}
+
 /** 统计自动 / 手动快照份数。 */
 function counts(root) {
 	const names = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
@@ -163,6 +175,64 @@ console.log("dsh-guard prune-test");
 		assert.equal(existsSync(fresh), true, "新快照应保留");
 	});
 	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------- 场景 6：Snapshot 模式不再隐式删快照（C4 回归） ----------
+// 旧实现 New-DshSnapshot 尾部硬编码"自动快照留 40 份"直接 Remove-Item，
+// 绕过 Prune 的三道安全闸门，且让 keepAutoSnapshots 形同虚设。
+{
+	const root = mkdtempSync(join(tmpdir(), "dsh-guard-snap-norotate-"));
+	const dsh = mkdtempSync(join(tmpdir(), "dsh-guard-snap-dsh-"));
+	// 造一个最小 .dsh，让 Snapshot 能通过 Test-Snapshot
+	mkdirSync(join(dsh, "storages"), { recursive: true });
+	mkdirSync(join(dsh, "sessions", "s1"), { recursive: true });
+	mkdirSync(join(dsh, "profiles", "desktop"), { recursive: true });
+	writeFileSync(join(dsh, "storages", "workspace.json"), "{}\n", "utf8");
+	writeFileSync(join(dsh, "profiles", "desktop", "package.json"), '{"name":"p"}\n', "utf8");
+	writeFileSync(join(dsh, "sessions", "s1", "session.v4.jsonl.zstd"), ZSTD_MAGIC);
+
+	// 预置 45 份"旧自动快照"（都够老，不会被 Prune 的 10 分钟闸门挡住）
+	const HOUR = 3600_000;
+	for (let i = 0; i < 45; i++) makeSnapshot(root, `20260101-${String(i).padStart(2, "0")}0000`, (100 - i) * HOUR);
+	const before = counts(root).total;
+
+	const r = runSnapshot(root, dsh);
+	check("Snapshot 模式正常退出（C4）", () => {
+		assert.equal(r.status, 0, `exit=${r.status}\n${r.out}`);
+	});
+	check("Snapshot 不再隐式删除已有快照（C4）：45 → 46，一份不少", () => {
+		const after = counts(root).total;
+		assert.equal(after, before + 1, `应只新增自己那一份，实际 ${before} → ${after}`);
+		assert.ok(after > 40, "不应用 40 份硬上限砍掉");
+	});
+	rmSync(root, { recursive: true, force: true });
+	rmSync(dsh, { recursive: true, force: true });
+}
+
+// ---------- 场景 7：Snapshot 落盘后验证（C2 回归） ----------
+{
+	const root = mkdtempSync(join(tmpdir(), "dsh-guard-snap-verify-"));
+	const dsh = mkdtempSync(join(tmpdir(), "dsh-guard-snap-verify-dsh-"));
+	mkdirSync(join(dsh, "storages"), { recursive: true });
+	mkdirSync(join(dsh, "sessions", "s1"), { recursive: true });
+	mkdirSync(join(dsh, "profiles", "desktop"), { recursive: true });
+	writeFileSync(join(dsh, "storages", "workspace.json"), "{}\n", "utf8");
+	writeFileSync(join(dsh, "profiles", "desktop", "package.json"), '{"name":"p"}\n', "utf8");
+	writeFileSync(join(dsh, "sessions", "s1", "session.v4.jsonl.zstd"), ZSTD_MAGIC);
+
+	const r = runSnapshot(root, dsh);
+	check("Snapshot 输出 @@GUARD:SNAPSHOT-OK@@ 标记（C2）", () => {
+		assert.match(r.out, /@@GUARD:SNAPSHOT-OK@@/);
+	});
+	check("确实落盘了一份非空快照（C2）", () => {
+		const dirs = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory());
+		assert.ok(dirs.length >= 1, "应有快照目录");
+		const d = join(root, dirs[0].name);
+		const size = readdirSync(d).length;
+		assert.ok(size > 0, "快照目录不应为空");
+	});
+	rmSync(root, { recursive: true, force: true });
+	rmSync(dsh, { recursive: true, force: true });
 }
 
 console.log(`\n${passed} 项通过`);

@@ -42,9 +42,10 @@
         notifyOnError: true
         # 脚本报告发现异常（隔离会话 / 触发回滚）时弹卡片提醒，即使退出码是 0
         notifyOnFault: true
-        # 清理时保留最新 40 份自动快照（每 2 小时一份，约 3.3 天）
-        keepAutoSnapshots: 40
-        # 清理时保留最新 20 份手动/故障现场快照；0 表示全删
-        keepManualSnapshots: 20
+        # 清理时保留最新 12 份自动快照（每 2 小时一份，约 1 天）
+        # 单份快照约等于 sessions 全量大小（本机实测 270 MB），40 份会占 10 GB+，别设太大
+        keepAutoSnapshots: 12
+        # 清理时保留最新 6 份手动/故障现场快照；0 表示全删
+        keepManualSnapshots: 6
         # 额外删除超过多少天的快照；0 表示不按天淘汰，只按份数
         pruneOlderThanDays: 0

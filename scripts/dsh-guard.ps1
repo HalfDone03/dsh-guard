@@ -61,6 +61,11 @@ param(
   # Prune：额外删除超过 N 天的快照（0 = 不按天淘汰）
   [int]$OlderThanDays = 0,
 
+  # 不动真实进程：跳过 Stop-Dsh / Start-DshAndVerify。
+  # 给隔离演练和测试用 —— 否则在临时 DshRoot 上验证回滚，仍会把正在运行的
+  # 真实 DSH 全部杀掉，演练就变成拿生产环境冒险了。
+  [switch]$NoProcessControl,
+
   # 会话全文备份根目录（只在设置时才打印）
   [string]$TranscriptRoot = ''
 )
@@ -83,16 +88,28 @@ $ProfDir = Join-Path $DshHome 'profiles\desktop'
 
 function Write-Log {
   param([string]$Message, [ValidateSet('INFO', 'WARN', 'ERR', 'OK')][string]$Level = 'INFO')
-  $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+  # 路径/异常信息可能含换行或控制字符（甚至伪造出 "[OK]" 这样的假行），
+  # 插件的故障识别靠逐行匹配关键词，被注入就会误判。统一压成单行。
+  $safe = ([string]$Message) -replace '[\r\n\t]+', ' ' -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', ''
+  $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $safe
   $color = switch ($Level) {
     'ERR' { 'Red' } 'WARN' { 'Yellow' } 'OK' { 'Green' } default { 'Gray' }
   }
   Write-Host $line -ForegroundColor $color
   try {
-    if (-not (Test-Path $BackupRoot)) { New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null }
+    if (-not (Test-Path -LiteralPath $BackupRoot)) {
+      # 不再静默重建：backupRoot 在运行中途消失意味着之前的快照可能已全部丢失，
+      # 必须让插件（以及看日志的人）看见这件事，而不是"若无其事"地建个空目录继续。
+      if (-not $script:BackupRootMissingLogged) {
+        $script:BackupRootMissingLogged = $true
+        Write-Host ('{0} [ERR] GUARD_BACKUP_ROOT_MISSING 快照根目录不存在，已重建（此前的快照可能已丢失）：{1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $BackupRoot)
+      }
+      New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+    }
     Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
   } catch { }
 }
+$script:BackupRootMissingLogged = $false
 
 function Write-Head {
   param([string]$Text)
@@ -192,7 +209,11 @@ function Get-AppExe {
 }
 
 function Get-DshProcesses {
-  Get-Process -Name 'DeepSeek Harness','DeepSeekRuntime' -ErrorAction SilentlyContinue
+  # 实测运行时进程名是 "DeepSeek Harness"（Electron 多进程，一次七八个：主进程 +
+  # 渲染 + GPU + utility）。DeepSeekRuntime 是旧/备用命名，一并兼容。
+  # 若将来主进程改名而这里没跟上，Stop-Dsh 会误判"应用未运行"，
+  # 于是回滚会在应用仍在运行时 Move .dsh —— 所以宁可多列几个候选。
+  Get-Process -Name 'DeepSeek Harness','DeepSeekRuntime','DeepSeek-Harness' -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------- 健康检查
@@ -442,26 +463,40 @@ function New-DshSnapshot {
   $sizeMb = [math]::Round(((Get-ChildItem -Recurse -File $dest -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum) / 1MB, 1)
   Write-Log ("  完成：{0:N1} MB，剔除 0 字节 {1}，损坏 {2}，判定：{3}" -f $sizeMb, $zero.Count, $bad.Count, $check.Reason) ($(if ($check.Ok) { 'OK' } else { 'WARN' }))
 
-  # 轮转：自动快照留 40 份；manual-* 永不删
-  $auto = Get-ChildItem -Directory $Root -ErrorAction SilentlyContinue |
-          Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending
-  if ($auto.Count -gt 40) {
-    $auto | Select-Object -Skip 40 | ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
-  }
+  # 注意：这里**不再**做任何轮转/删除。
+  #
+  # 旧实现在这里硬编码"自动快照留 40 份"直接 Remove-Item，完全绕过 Prune 的三道安全闸门
+  # （pending-restore 检查 / 至少留 1 份健康快照 / 10 分钟内可能正在写的快照），
+  # 而且让 keepAutoSnapshots 配置形同虚设（用户调成 100 也照样在 41 份时被删）。
+  # 删除只允许发生在 Prune-Snapshots 里，那里才有完整闸门。
   return $dest
 }
 
 function Get-HealthySnapshots {
-  param([string]$Root = $BackupRoot)
+  param([string]$Root = $BackupRoot, [int]$MaxScan = 60)
   if (-not (Test-Path $Root)) { return @() }
   $out = @()
   # 必须按时间倒序：按目录名字典序时 manual-* 会排到 2026* 前面，
   # 被误当"最新"回滚（2026-12-02 01:10 事故中差点回滚到 11-13 的 manual 快照）。
-  $dirs = @(Get-ChildItem -Directory $Root -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+  #
+  # 只扫最近 $MaxScan 份：Test-Snapshot 会对每份做全量 JSON 解析 + zstd 魔数检查，
+  # 快照积到几十份时 Verify 曾跑到 90-96 秒，逼近 3 分钟 idle 超时边缘（可能被插件误杀）。
+  # 判断"有没有健康快照"和"挑最新一份"都只需要前若干份，没必要全扫。
+  $dirs = @(Get-ChildItem -Directory $Root -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First ([math]::Max(1, $MaxScan)))
   foreach ($d in $dirs) {
     $t = Test-Snapshot -Dir $d.FullName
     if ($t.Ok) { $out += [pscustomobject]@{ Dir = $d.FullName; Name = $d.Name; Sessions = $t.Sessions; Time = $d.LastWriteTime } }
   }
+  # 返回数组本身，不要用 ,$out 再包一层。
+  #
+  # 踩过的坑：早先为了规避"单元素数组被解包成标量"写成 return ,$out，
+  # 但调用方普遍写 @(Get-HealthySnapshots)，于是变成「@(一个数组)」→
+  # $healthy[0] 拿到的是整个内层数组而不是第一个快照，
+  # 后面 $healthy[0].Time.ToString(...) 直接抛 MethodException。
+  # 正确做法：函数返回普通数组（$out 已用 @() 初始化，PowerShell 传数组时不会解包），
+  # 调用方统一用 @() 兜底标量情况。两边各司其职。
   return $out
 }
 
@@ -473,7 +508,9 @@ function Invoke-SessionRelink {
   $node = Get-NodeExe
   if (-not $node) { Write-Log '未找到 node，跳过会话重挂（workspace.json 保持原样）' 'WARN'; return $false }
 
-  $jsPath = Join-Path $env:TEMP 'dsh-guard-relink.js'
+  # 每次用唯一文件名：固定路径 dsh-guard-relink.js 放在 %TEMP% 里可能被同机其它进程
+  # 预置成符号链接（Set-Content 就会写穿到任意文件），两个 guard 实例并发时也会互相覆盖。
+  $jsPath = Join-Path $env:TEMP ('dsh-guard-relink-{0}-{1}.js' -f $PID, (Get-Random -Minimum 100000 -Maximum 999999))
   $js = @'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -612,7 +649,12 @@ if (write) fs.writeFileSync(wsFile, JSON.stringify(ws, null, 2) + '\n', 'utf8');
 
   $args = @($jsPath, $DshRoot)
   if ($Write -and -not $DryRun) { $args += '--write' }
-  $out = & $node @args 2>&1
+  try {
+    $out = & $node @args 2>&1
+  } finally {
+    # 临时脚本必须收掉：里面含会话重建逻辑，留在 %TEMP% 里既占地方也可能被替换利用。
+    try { if (Test-Path -LiteralPath $jsPath) { Remove-Item -LiteralPath $jsPath -Force } } catch { }
+  }
   $text = ($out | Out-String).Trim()
   try {
     $r = $text | ConvertFrom-Json
@@ -629,11 +671,21 @@ if (write) fs.writeFileSync(wsFile, JSON.stringify(ws, null, 2) + '\n', 'utf8');
 function Stop-Dsh {
   $procs = @(Get-DshProcesses)
   if ($procs.Count -eq 0) { Write-Log '应用未运行'; return $true }
-  Write-Log ("关闭 {0} 个 DeepSeekRuntime 进程" -f $procs.Count)
-  foreach ($p in $procs) { try { $p.CloseMainWindow() | Out-Null } catch { } }
-  Start-Sleep -Seconds 3
+  Write-Log ("关闭 {0} 个 DeepSeek Harness 进程" -f $procs.Count)
+
+  # 只对有主窗口的进程发 CloseMainWindow（通常就一个主进程）。
+  # Electron 的渲染/GPU/utility 进程没有窗口，对它们调 CloseMainWindow 既无效
+  # 又会让主进程的退出流程收到多余信号。让主进程优雅退出，子进程会跟着走。
+  $gui = @($procs | Where-Object { $_.MainWindowHandle -ne 0 })
+  if ($gui.Count -gt 0) {
+    foreach ($p in $gui) { try { $p.CloseMainWindow() | Out-Null } catch { } }
+    Start-Sleep -Seconds 3
+  }
+
   $left = @(Get-DshProcesses)
   if ($left.Count -gt 0) {
+    # 3 秒后还有残留（主进程没响应 / 僵尸子进程）：逐个强杀。
+    # 这里必须用 -Id 精确杀，不能按名字杀，否则可能误伤刚被 DSH 拉起的其它实例。
     foreach ($p in $left) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { } }
     Start-Sleep -Seconds 3
   }
@@ -691,6 +743,21 @@ function Start-DshAndVerify {
 function Restore-FromSnapshot {
   param([string]$SnapshotDir)
 
+  # 计算 backupRoot 相对 DshHome 的顶层名字（若它在 DshHome 之外则为空）。
+  # 必须在「搬走 .dsh」之前算好：默认布局 ~/.dsh/guard-backup 就在 .dsh 内部，
+  # 否则 Move-Item 会把备份连同 .dsh 一起搬进 .dsh.broken-*，
+  # 新的 .dsh 下重建出空 guard-backup，历史快照全部困在 broken 里（演练实测）。
+  $backupTopName = $null
+  try {
+    $dshFull = [System.IO.Path]::GetFullPath($DshHome).TrimEnd('\', '/')
+    $bakFull = [System.IO.Path]::GetFullPath($BackupRoot).TrimEnd('\', '/')
+    $prefix = $dshFull + '\'
+    if ([string]::Compare($bakFull, 0, $prefix, 0, $prefix.Length, [StringComparison]::OrdinalIgnoreCase) -eq 0) {
+      $relative = $bakFull.Substring($prefix.Length)
+      $backupTopName = ($relative -split '[\\/]')[0]
+    }
+  } catch { }
+
   Write-Head "从快照恢复：$SnapshotDir"
   if (-not (Test-Path $SnapshotDir)) { throw "快照不存在：$SnapshotDir" }
   $check = Test-Snapshot -Dir $SnapshotDir
@@ -720,28 +787,72 @@ function Restore-FromSnapshot {
     }
   }
 
-  # 1) 记录"回滚已开始"：若本进程随应用一起被杀，下次看门狗不会再次自动杀应用
-  if (-not $DryRun) {
-    try {
-      @{
-        snapshot  = $SnapshotDir
-        startedAt = (Get-Date).ToString('s')
-        phase     = 'stopping'
-      } | ConvertTo-Json | Set-Content -LiteralPath $script:PendingFile -Encoding UTF8
-    } catch { Write-Log ('  写入回滚标记失败：' + $_.Exception.Message) 'WARN' }
+  # 1) 关应用（避免退出时把旧状态写回）。必须在写 pending 标记之前确认真的关掉了，
+  #    否则应用仍在运行时 Move-Item 会失败/半成功，而 pending 标记已让下次看门狗不再重试。
+  if ($NoProcessControl) {
+    Write-Log '已指定 -NoProcessControl：跳过关闭应用（隔离演练 / 测试）' 'WARN'
+  } else {
+    $stopped = Stop-Dsh
+    if (-not $stopped) {
+      Write-Log '应用未能关闭（可能权限不足或进程僵死），中止回滚；不写 pending 标记，下次看门狗可继续重试' 'ERR'
+      return $false
+    }
   }
 
-  # 2) 关应用（避免退出时把旧状态写回）
-  Stop-Dsh | Out-Null
+  # 2) 记录"回滚已开始"：若本进程随应用一起被杀，下次看门狗不会再次自动杀应用
+  try {
+    @{
+      snapshot  = $SnapshotDir
+      startedAt = (Get-Date).ToString('s')
+      phase     = 'restoring'
+    } | ConvertTo-Json | Set-Content -LiteralPath $script:PendingFile -Encoding UTF8
+  } catch { Write-Log ('  写入回滚标记失败：' + $_.Exception.Message) 'WARN' }
+  Write-Host '@@GUARD:RESTORE-BEGIN@@'
 
-  # 2) 旧树整体改名保留（不删）
+  # 3) 旧树整体改名保留（不删）
+  #
+  # 必须把备份放在 DshHome 的**父目录**，不能写死 $env:USERPROFILE：
+  # -DshRoot 被指定到别处时（隔离演练、测试、或用户自定义数据目录），
+  # 写死 USERPROFILE 会把 .dsh.broken-* 丢到用户主目录，和 DshHome 分居两处，
+  # 回迁逻辑随后就找不到它。用父目录还保证同一卷，Move-Item 才是原子改名。
   $brokenName = '.dsh.broken-' + $script:Stamp
-  $brokenPath = Join-Path $env:USERPROFILE $brokenName
+  $brokenPath = Join-Path (Split-Path $DshHome -Parent) $brokenName
+
+  # 3a) 若快照根目录在 .dsh **内部**（默认布局：~/.dsh/guard-backup），
+  #     必须在搬走 .dsh 之前把它移到外面暂存。
+  #
+  # 否则 Move-Item 会把备份连同 .dsh 一起搬进 .dsh.broken-*，
+  # 新 .dsh 下重新建出一个空 guard-backup ——
+  # 结果：回滚「成功」了，但所有历史快照都困在 broken 目录里，
+  # backupRoot 指向空目录，等于把唯一的救命数据弄丢（演练实测复现）。
+  $backupStash = $null
+  if ($backupTopName) {
+    $backupInDsh = Join-Path $DshHome $backupTopName
+    if (Test-Path -LiteralPath $backupInDsh) {
+      $backupStash = Join-Path (Split-Path $DshHome -Parent) ('.guard-backup.stash-' + $script:Stamp)
+      Write-Log ("  快照根目录在 .dsh 内，先移出暂存 -> $backupStash")
+      Move-Item -LiteralPath $backupInDsh -Destination $backupStash -Force
+      # 备份搬走后，脚本的日志/pending 目标会指向不存在的路径；
+      # 重定向到暂存目录，保证回滚过程中的日志和标记仍然写进真正的备份里。
+      $script:LogFile = Join-Path $backupStash 'guard.log'
+      $script:PendingFile = Join-Path $backupStash 'pending-restore.json'
+    }
+  }
+
   if (Test-Path $DshHome) {
     Write-Log "旧状态改名保留 -> $brokenPath"
     Move-Item -LiteralPath $DshHome -Destination $brokenPath -Force
   }
   New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
+
+  # 3b) 把暂存的备份放回 .dsh 内（回到它原本的位置）
+  if ($backupStash -and (Test-Path -LiteralPath $backupStash)) {
+    $backupRestored = Join-Path $DshHome $backupTopName
+    Move-Item -LiteralPath $backupStash -Destination $backupRestored -Force
+    $script:LogFile = Join-Path $backupRestored 'guard.log'
+    $script:PendingFile = Join-Path $backupRestored 'pending-restore.json'
+    Write-Log ("  快照根目录已放回 -> $backupRestored")
+  }
 
   # 3) 复制快照内容
   foreach ($item in @('sessions', 'session_projcache', 'workspace.json', 'profile')) {
@@ -762,19 +873,56 @@ function Restore-FromSnapshot {
     }
   }
 
-  # 4) 授权与附件回迁（快照里没有这些）
-  $keep = @('.credentials.yaml', 'attachments', 'meme-packs', 'channel-pack', 'memory', 'our-free-model', 'openai-gateway')
-  foreach ($k in $keep) {
-    $src = Join-Path $brokenPath $k
-    if (-not (Test-Path $src)) { continue }
-    $dst = Join-Path $DshHome $k
-    if (Test-Path $src -PathType Container) {
-      robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    } else {
-      Copy-Item $src $dst -Force
+  # 4) 快照未覆盖的内容整体回迁（凭据、附件、各插件的状态文件…）
+  #
+  # 旧实现用白名单，结果 .env / .credentials.yaml 之外的第三方状态（如 .workbuddy-*.json、
+  # 各插件的登录态）全都留在 .dsh.broken-* 里，用户回滚后要手工搬回来。
+  # 改成"快照没覆盖的都回迁"，只排除不该动的项，避免新插件状态再次丢失。
+  # 注意 storages 要单独处理：workspace.json 与 session_projcache 已由快照写入，不能被旧值盖掉。
+  #
+  # 还要排除 backupRoot 本身：默认它就是 ~/.dsh/guard-backup，**在 .dsh 内部**。
+  # 不排除的话，回滚会把整个备份目录（本机实测 1.4 GB）搬进 .dsh.broken-* 再搬回来：
+  # 白白复制上 GB 数据、拖慢回滚；更糟的是日志和 pending 标记就在那儿，
+  # 中途失败会让备份"困"在 broken 目录里，下次连快照都找不到。
+  $coveredTop = @('sessions', 'storages', 'workspace.json', 'profile')
+
+
+  $restored = 0
+  foreach ($child in @(Get-ChildItem -LiteralPath $brokenPath -Force -ErrorAction SilentlyContinue)) {
+    if ($coveredTop -contains $child.Name) { continue }
+    if ($backupTopName -and $child.Name -eq $backupTopName) {
+      Write-Log ("  跳过 " + $child.Name + "（快照根目录就在 .dsh 内，不参与搬运）")
+      continue
     }
-    Write-Log "  回迁 $k"
+    $dst = Join-Path $DshHome $child.Name
+    if ($child.PSIsContainer) {
+      robocopy $child.FullName $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    } else {
+      Copy-Item -LiteralPath $child.FullName -Destination $dst -Force
+    }
+    $restored++
+    Write-Log ("  回迁 " + $child.Name)
   }
+
+  # storages 下除快照已覆盖的项之外，其余（如插件自建缓存）也回迁
+  $brokenStorages = Join-Path $brokenPath 'storages'
+  if (Test-Path -LiteralPath $brokenStorages) {
+    $coveredStorages = @('workspace.json', 'session_projcache')
+    $dstStorages = Join-Path $DshHome 'storages'
+    New-Item -ItemType Directory -Force -Path $dstStorages | Out-Null
+    foreach ($child in @(Get-ChildItem -LiteralPath $brokenStorages -Force -ErrorAction SilentlyContinue)) {
+      if ($coveredStorages -contains $child.Name) { continue }
+      $dst = Join-Path $dstStorages $child.Name
+      if ($child.PSIsContainer) {
+        robocopy $child.FullName $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+      } else {
+        Copy-Item -LiteralPath $child.FullName -Destination $dst -Force
+      }
+      $restored++
+      Write-Log ("  回迁 storages\\" + $child.Name)
+    }
+  }
+  Write-Log ("  共回迁 {0} 项快照未覆盖的内容" -f $restored)
 
   # 5) profile 兜底：清单为空就写最小模板
   $pkgPath = Join-Path $ProfDir 'package.json'
@@ -797,8 +945,12 @@ function Restore-FromSnapshot {
 '@ | Set-Content -LiteralPath $pkgPath -Encoding UTF8
   }
 
-  # 6) 会话重挂
-  Invoke-SessionRelink -Home $DshHome -Write | Out-Null
+  # 6) 会话重挂（参数名必须是 $DshRoot；旧代码传 -Home 会因 ErrorActionPreference=Stop 抛错中断回滚）
+  try {
+    Invoke-SessionRelink -DshRoot $DshHome -Write | Out-Null
+  } catch {
+    Write-Log ("  会话重挂失败（不阻断回滚）：" + $_.Exception.Message) 'WARN'
+  }
 
   # 7) 插件重装
   if (-not $SkipInstall) {
@@ -820,6 +972,7 @@ function Restore-FromSnapshot {
 
   try { if (Test-Path $script:PendingFile) { Remove-Item -LiteralPath $script:PendingFile -Force } } catch { }
   Write-Log '恢复动作完成' 'OK'
+  Write-Host '@@GUARD:RESTORE-END@@'
   return $true
 }
 
@@ -829,7 +982,9 @@ function Get-BestSnapshot {
     if (-not (Test-Path $Preferred)) { throw "指定的快照不存在：$Preferred" }
     return $Preferred
   }
-  $healthy = Get-HealthySnapshots
+  # 注意 @(...)：Get-HealthySnapshots 只有一个元素时返回的是单个对象而不是数组，
+  # 直接 .Count 会得到空值（日志里就出现「找到  份健康快照」）。必须强制成数组。
+  $healthy = @(Get-HealthySnapshots)
   if ($healthy.Count -eq 0) { throw "找不到任何健康快照（$BackupRoot 全被污染或不存在）" }
   Write-Log ("找到 {0} 份健康快照，选最新的：{1}（{2}）" -f $healthy.Count, $healthy[0].Name, $healthy[0].Time.ToString('yyyy-MM-dd HH:mm:ss'))
   return $healthy[0].Dir
@@ -984,7 +1139,7 @@ function Invoke-Watch {
       Write-Log ("  尝试自动回滚到：" + (Split-Path $snap -Leaf))
       $ok = Restore-FromSnapshot -SnapshotDir $snap
       if ($ok) {
-        if (-not $NoRestart -and -not $DryRun) { Start-DshAndVerify | Out-Null }
+        if (-not $NoRestart -and -not $DryRun -and -not $NoProcessControl) { Start-DshAndVerify | Out-Null }
         $after = Test-DshHealth
         if ($after.Ok) { Write-Log '看门狗：回滚成功，已恢复正常' 'OK' }
         else { Write-Log '看门狗：回滚后仍不健康，请人工介入' 'ERR' }
@@ -1138,8 +1293,12 @@ switch ($Mode) {
     $h = Test-DshHealth
     Show-Health -Health $h
     Write-Log '=== 快照健康度 ==='
-    $snaps = Get-HealthySnapshots
-    if ($snaps.Count -eq 0) { Write-Log '  没有任何健康快照！立刻跑 -Mode Snapshot' 'ERR' }
+    $snaps = @(Get-HealthySnapshots)
+    if ($snaps.Count -eq 0) {
+      Write-Log '  没有任何健康快照！立刻跑 -Mode Snapshot' 'ERR'
+      # 确定性 ASCII 标记：插件的 FAULT_RE 不必依赖中文关键词就能识别"安全网已消失"
+      Write-Host '@@GUARD:NO-HEALTHY-SNAPSHOT@@'
+    }
     else {
       foreach ($s in ($snaps | Select-Object -First 5)) {
         Write-Log ("  {0}  会话 {1}" -f $s.Name, $s.Sessions) 'OK'
@@ -1152,6 +1311,18 @@ switch ($Mode) {
     $dest = New-DshSnapshot
     $t = Test-Snapshot -Dir $dest
     if (-not $t.Ok) { Write-Log ("快照判定不健康：" + $t.Reason) 'ERR'; exit 2 }
+    # 落盘后验证：目录必须真实存在于 BackupRoot 下且非空。
+    # 只看 Test-Snapshot 不够——它检查的是 $dest 本身，若 BackupRoot 中途被外部删掉、
+    # $dest 被重建到别处或为空，快照会"报告成功"但实际不存在（2026-12-02 本机实证）。
+    if ($DryRun) { break }
+    $real = Get-Item -LiteralPath $dest -ErrorAction SilentlyContinue
+    $size = 0
+    if ($real) { $size = (Get-ChildItem -LiteralPath $dest -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum }
+    if (-not $real -or $size -le 0) {
+      Write-Log ("快照落盘验证失败：{0} 不存在或为空（{1} 字节）" -f $dest, $size) 'ERR'
+      exit 4
+    }
+    Write-Host '@@GUARD:SNAPSHOT-OK@@'
   }
 
   'Prune' {
@@ -1169,8 +1340,15 @@ switch ($Mode) {
 
   'Restore' {
     $snap = Get-BestSnapshot -Preferred $FromSnapshot
-    Restore-FromSnapshot -SnapshotDir $snap | Out-Null
-    if (-not $NoRestart -and -not $DryRun) { Start-DshAndVerify | Out-Null }
+    # 必须接住返回值：中止回滚时不能继续去启动应用，否则会拿着没恢复的状态启动，
+    # 用户以为回滚完成了。注意 DryRun 下函数按设计返回 $false（表示"没有真的做"），
+    # 那不是失败，不能据此 exit 5。
+    $restored = Restore-FromSnapshot -SnapshotDir $snap
+    if (-not $DryRun -and -not $restored) {
+      Write-Log '恢复未执行（见上方原因），不启动应用' 'ERR'
+      exit 5
+    }
+    if (-not $NoRestart -and -not $DryRun -and -not $NoProcessControl) { Start-DshAndVerify | Out-Null }
   }
 
   'Auto' {
@@ -1186,13 +1364,21 @@ switch ($Mode) {
       $dest = New-DshSnapshot
       $t = Test-Snapshot -Dir $dest
       Write-Log ("快照判定：" + $t.Reason) ($(if ($t.Ok) { 'OK' } else { 'WARN' }))
-      # 3) 未装任务则装
-      if (-not (Get-ScheduledTask -TaskName 'dsh-guard-watch' -ErrorAction SilentlyContinue)) {
-        Write-Head '第三步：安装看门狗'
-        Install-GuardTasks
+      # 3) 快照补完了
+      #
+      # 这里原来会调 Install-GuardTasks 注册 Windows 计划任务（dsh-guard-watch /
+      # dsh-guard-snapshot），但插件的核心卖点恰恰是"用进程内调度取代计划任务，
+      # 从根上不弹 PowerShell 窗口"。Auto 模式多由 launch.vbs 在开机/崩溃恢复时触发，
+      # 一装计划任务就会把弹窗问题重新引回来，与插件定位直接冲突。
+      # 需要计划任务的是纯命令行用户，他们可以显式跑 -Mode Install。
+      if (-not $DryRun) {
+        $existingTask = Get-ScheduledTask -TaskName 'dsh-guard-watch' -ErrorAction SilentlyContinue
+        if ($existingTask) {
+          Write-Log ("检测到遗留计划任务 dsh-guard-watch（{0}）：插件已用进程内调度，建议 -Mode Install 之外手动禁用，避免与插件重复执行" -f $existingTask.State) 'WARN'
+        }
       }
       # 4) 没在跑就拉起来
-      if ((Get-DshProcesses | Measure-Object).Count -eq 0 -and -not $NoRestart -and -not $DryRun) {
+      if ((Get-DshProcesses | Measure-Object).Count -eq 0 -and -not $NoRestart -and -not $DryRun -and -not $NoProcessControl) {
         Write-Head '第四步：启动应用'
         Start-DshAndVerify | Out-Null
       }
@@ -1206,14 +1392,21 @@ switch ($Mode) {
       Write-Log ("使用快照：" + $snap)
 
       Write-Head '第四步：恢复'
-      Restore-FromSnapshot -SnapshotDir $snap | Out-Null
+      # 必须接住返回值：Restore-FromSnapshot 会在"应用关不掉 / 当前状态无法快照"
+      # 这类情况下返回 $false 中止回滚。旧代码 | Out-Null 丢掉结果后照常往下走，
+      # 于是没恢复成也会打印"复查"和"启动"，看起来像成功了。
+      $restored = Restore-FromSnapshot -SnapshotDir $snap
+      if (-not $DryRun -and -not $restored) {
+        Write-Log '恢复未执行（见上方原因），中止后续步骤；请人工检查' 'ERR'
+        exit 5
+      }
 
       Write-Head '第五步：复查'
       $after = Test-DshHealth
       Show-Health -Health $after
 
       Write-Head '第六步：启动并验证'
-      if (-not $NoRestart -and -not $DryRun) {
+      if (-not $NoRestart -and -not $DryRun -and -not $NoProcessControl) {
         $ok = Start-DshAndVerify
         if (-not $ok) { Write-Log '启动未通过，输出已写入 guard.log' 'ERR'; exit 3 }
       }

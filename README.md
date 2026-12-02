@@ -68,14 +68,22 @@ dsh plugin --profile desktop add link:E:/path/to/dsh-guard
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `pruneMinutes` | 720 | 清理间隔（分钟） |
-| `keepAutoSnapshots` | 40 | 保留最新多少份自动快照（每 2 小时一份，约 3.3 天） |
-| `keepManualSnapshots` | 20 | 保留最新多少份手动/故障现场快照；0 = 全删 |
+| `keepAutoSnapshots` | 12 | 保留最新多少份自动快照（每 2 小时一份，约 1 天） |
+| `keepManualSnapshots` | 6 | 保留最新多少份手动/故障现场快照；0 = 全删 |
 | `pruneOlderThanDays` | 0 | 额外删除超过 N 天的快照；0 = 不按天淘汰 |
 
 **安全闸门**（任一触发就跳过清理，绝不误删）：
 - 恢复在途（`pending-restore.json` 存在）
 - 删除后会没有健康快照
 - 快照 mtime 在 10 分钟内（可能正在写）
+
+**快照只在 Prune 里删。** `-Mode Snapshot` 本身不做任何轮转/删除 ——
+旧版本在打完快照后硬编码"自动快照留 40 份"直接删，绕过了上面三道闸门，
+也让 `keepAutoSnapshots` 失效。现在删除路径只有 `-Mode Prune` 一条。
+
+**注意快照体积。** 单份快照约等于 `sessions` 全量（实测 270 MB/份，其中 sessions
+已是 zstd 压缩，没法再压小）。按默认 12+6 份算约 4.9 GB；把它调到 40+20 会占
+**15.8 GB**，每 2 小时新增 270 MB。设之前先看看磁盘。
 
 想预演清理而不真的删，手动跑：
 
@@ -94,7 +102,29 @@ powershell -ExecutionPolicy Bypass -File "路径\scripts\dsh-guard.ps1" -Mode Pr
 
 - Windows（脚本依赖 PowerShell）
 - DSH >= 0.2.1-rc.2
-- 可选：`dsh-nudge`（失败/异常时弹桌面卡片提醒；没装也只写日志）
+- 可选：`dsh-nudge`。注意当前 dsh-nudge 并未把自身注册为可调用的 cordis 服务，
+  所以本插件**拿不到它的接口**，提醒会降级为写日志（`%DSH_HOME%\logs\dsh-guard.log`，
+  带「提醒（未送达桌面）」前缀）。这是有意为之：宁可明确记日志，也不假装发成功。
+  同一个日志和 `dsh-guard-status.json` 里仍能看到每一轮的 fault / 退出码 / 摘要。
+
+## 回滚演练（不碰真实数据）
+
+回滚是唯一会重写 `.dsh` 的操作，真机演练要停 DSH、搬整个数据目录，代价高。
+用隔离演练在不影响生产的前提下验证整条链路：
+
+```powershell
+npm run rehearse
+```
+
+它会：复制真实 `.dsh` 到临时沙箱（**忠实复刻 `backupRoot` 位于 `.dsh` 内部的生产布局**）
+→ 构造一份带标记的目标快照 → 跑完整 `-Mode Restore -NoProcessControl -SkipInstall`
+→ 逐项校验 11 个断言（workspace 是否真的被回滚、旧树是否保留、凭据是否回迁、
+顶层项是否守恒、pending 是否清理、**备份有没有被搬走**、备份是否仍含快照、profile 是否恢复）。
+
+跑完沙箱保留在临时目录供人工检查，确认无误后手动删除。
+
+> 演练会暴露真机上看不出来的问题。1.3.2 修复的"回滚把整个备份目录搬走导致历史快照
+> 全部丢失"，就是这套演练发现的 —— 真跑一次就会永久失去所有历史快照。
 
 ## 手动兜底
 

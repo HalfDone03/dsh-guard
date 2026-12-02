@@ -1,5 +1,131 @@
 # Changelog
 
+## 1.3.2 (2026-12-03) — 回滚致命缺陷（隔离演练发现）
+
+用隔离沙箱在真实数据规模（107 个会话 / 47 个顶层项 / 1.6 GB 备份）上跑完整回滚，
+发现并修复三个会导致**备份彻底丢失**或**回滚直接崩溃**的问题。
+
+### 严重
+- **回滚会把整个快照目录搬走，导致历史快照全部丢失。**
+  默认布局 `backupRoot = ~/.dsh/guard-backup` 就在 `.dsh` **内部**。
+  `Move-Item $DshHome` 会把备份连同 `.dsh` 一起搬进 `.dsh.broken-*`，
+  随后脚本在新的空 `.dsh` 下重建出空 `guard-backup` ——
+  回滚"成功"，但所有历史快照困在 broken 目录里，`backupRoot` 指向空目录。
+  等同于把唯一的救命数据弄丢。
+  修复：搬走 `.dsh` **之前**先把备份移到同级暂存目录，搬完再放回；
+  期间把日志与 pending 标记重定向到暂存路径，保证回滚过程本身可追踪。
+- **`Get-HealthySnapshots` 返回值双层包装，回滚直接抛异常。**
+  早先为规避"单元素数组被解包成标量"写成 `return ,$out`，
+  而调用方普遍写 `@(Get-HealthySnapshots)`，于是 `$healthy[0]` 拿到的是
+  整个内层数组而非第一个快照，`$healthy[0].Time.ToString(...)` 抛
+  `Cannot find an overload for "ToString"`。**所有回滚路径当时都是不可用的。**
+  修复：函数返回普通数组，调用方统一 `@()` 兜底。
+- **`$backupTopName` 计算时机错误。** 该变量在"回迁"阶段才赋值，
+  但"先移出备份"的步骤在更早执行，读到的是 `$null`，修复形同虚设。
+  已把计算前置到 `Restore-FromSnapshot` 开头。
+
+### 新增
+- `-NoProcessControl` 开关：跳过 `Stop-Dsh` / `Start-DshAndVerify`。
+  隔离演练和测试必须用它，否则在临时 `DshRoot` 上验证回滚
+  仍会把正在运行的真实 DSH 全部杀掉。
+- `$brokenPath` 改为跟随 `DshRoot` 父目录，而非写死 `$env:USERPROFILE`。
+  否则 `-DshRoot` 指向别处时，`.dsh.broken-*` 会丢到用户主目录，
+  和 `DshRoot` 分居两处，回迁逻辑随后找不到它。
+- `scripts/rehearse-restore.ps1`：隔离回滚演练。
+  复制真实 `.dsh` 到临时沙箱（**忠实复刻 `backupRoot` 在 `.dsh` 内部的生产布局**），
+  构造带标记的目标快照，跑完整 `-Mode Restore -NoProcessControl -SkipInstall`，
+  再逐项校验 11 个断言：流程退出码、workspace 内容回滚、旧树保留、
+  凭据回迁、顶层项守恒、pending 清理、**备份未被搬走**、备份仍含快照、profile 恢复。
+  `npm run rehearse` 运行。
+
+### 关于"不放过空壳目录"
+演练初期断言把 `.dsh.broken-*/guard-backup` 一律判为失败，
+后来确认那是 `Move-Item` 之后重建日志时留下的**空壳**（0 字节、无快照）。
+断言已改为只检查"是否有实际内容或快照被搬走"，避免误报掩盖真问题。
+
+## 1.3.1 (2026-12-03) — 容量与进程控制调整
+
+重启后实测确认 1.3.0 的修复全部生效（Verify 从 90–96 秒降到 9–12 秒、
+错峰调度生效、同秒跳过消失、快照正常产出）。本轮处理实测暴露的新问题。
+
+### 快照保留策略（重要）
+- **默认份数下调：`keepAutoSnapshots` 40 → 12，`keepManualSnapshots` 20 → 6。**
+  单份快照约等于 sessions 全量（实测 **270 MB/份**，其中 sessions 226 MB 已是 zstd
+  压缩，无法再压小）。原默认 60 份上限 ≈ **15.8 GB**，且每天新增 3.2 GB，
+  约 5 天就会填满；下调后约 4.9 GB，约 1 天滚动。
+- 新增测试钉住这条约束：默认保留总占用超过 8 GB 会直接失败，
+  防止将来有人把数字调回去而不自觉。
+
+### 进程控制
+- **`-Mode Auto` 不再注册计划任务**。它原本会调 `Install-GuardTasks` 装上
+  `dsh-guard-watch` / `dsh-guard-snapshot`，而 Auto 多由 `launch.vbs` 在开机/崩溃
+  恢复时触发 —— 一装计划任务就把"每 10 分钟弹 PowerShell 窗口"的老问题引回来，
+  与插件"进程内调度"的核心定位直接冲突。改为只检测并提示遗留任务。
+  纯命令行用户仍可显式 `-Mode Install`。
+- `Stop-Dsh` 只对**有主窗口**的进程发 `CloseMainWindow`。Electron 的渲染/GPU/utility
+  进程没有窗口，对它们调用无效且会干扰主进程退出流程；让主进程优雅退出即可带动子进程。
+  残留进程仍按 `-Id` 精确强杀（不按名字杀，避免误伤）。
+- 进程名候选补充 `DeepSeek-Harness`；`DeepSeekRuntime` 保留兼容。
+  日志文案由「关闭 N 个 DeepSeekRuntime 进程」改为实际进程名「DeepSeek Harness」。
+
+## 1.3.0 (2026-12-02) — 全功能漏洞修复
+
+一轮针对"守护看起来正常但实际失效"的审计与修复。最核心的一条：**快照曾连续 10+ 小时
+一份都没有，而插件状态显示 `Snapshot ok=true`**，没人收到任何告警。
+
+### 严重
+
+- **快照静默丢失且不可见**：`Write-Log` 在 `backupRoot` 不存在时会 `New-Item -Force`
+  直接重建目录，于是目录被外部删掉后，下一轮照样"正常"跑完并 `exit 0`。
+  现在目录缺失会打印 `GUARD_BACKUP_ROOT_MISSING` 并计入故障信号；
+  Snapshot 模式增加**落盘后验证**（目录必须存在且非空，否则 `exit 4`）。
+- **「没有任何健康快照」不算故障**：`FAULT_RE` 不含这句，导致安全网消失被记成
+  `fault=false`。已补入，并额外加入确定性 ASCII 标记 `@@GUARD:NO-HEALTHY-SNAPSHOT@@`，
+  中文输出乱码时仍能报警。
+- **提醒功能从未生效**：`notifyNudge` 猜测 `ctx.get("nudge")` 后调 `.notify()` / `.push(payload)`。
+  实测 dsh-nudge 2.3.7 既没有注册 cordis 服务（`ctx.get` 恒为 `undefined`），
+  真实签名也是 `push(kind, detail)`，传对象会被 `config.kinds[kind] !== true` 挡掉。
+  三个通知开关全是摆设。现在明确降级为写日志（「提醒（未送达桌面）」前缀），不再假装成功。
+- **Snapshot 内硬编码 40 份轮转**：打完快照后直接 `Remove-Item`，绕过 Prune 的三道安全闸门，
+  并让 `keepAutoSnapshots` 失效。轮转已删除，删除路径只剩 `-Mode Prune`。
+- **回滚在应用未关闭时执行**：`Stop-Dsh | Out-Null` 丢弃返回值，关不掉也继续 `Move-Item`，
+  此时 `pending-restore.json` 已写入，下次看门狗不再自动重试。
+
+### 高
+
+- **Watch / Verify 同秒碰撞后直接丢弃**：间隔都是 10 的倍数，每 30 分钟撞一次，
+  被挡下的那轮就此消失，`nextRuns` 还显示一个永远不来的时间。现在改为**排队补跑**，
+  四个定时器另加 0/20/40/60 秒错峰。
+- **回滚识别依赖中文关键词**：编码一变就认不出"正在回滚"，3 分钟无输出即 `taskkill /T`
+  砍掉正在搬数据的 robocopy。新增 ASCII 标记 `@@GUARD:RESTORE-BEGIN@@` / `@@GUARD:RESTORE-END@@`。
+- **会话重挂参数名错误**：函数签名是 `-DshRoot`，调用传的是 `-Home`，
+  `ErrorActionPreference=Stop` 下会在回滚第 6 步抛错中断。已修正并加 try/catch 不阻断回滚。
+- **恢复白名单漏掉敏感状态**：只回迁 7 个硬编码项，`.env`、各第三方插件的登录态
+  （`.workbuddy-*.json` 等）全留在 `.dsh.broken-*` 里。改为"快照未覆盖的项整体回迁"。
+- **Verify 曾跑到 90-96 秒**（快照多时要逐份全量校验），逼近 3 分钟 idle 超时。
+  `Get-HealthySnapshots` 增加 `-MaxScan`（默认只扫最近 60 份）。
+- **从任意目录 `import()` 代码**：`schemasteryBases` 会遍历 `~/.dsh/profiles` 下每个子目录并
+  执行解析到的模块。已收窄为只认确实装了 schemastery 的当前 profile。
+
+### 中 / 低
+
+- `launch.vbs` 用 `AppActivate` 判断"是否在跑" —— 那是切换前台的 API，会抢焦点，
+  且按窗口标题匹配（`DeepSeekRuntime` 进程标题未必含 "DeepSeek Harness"）→ 误判后重复拉起。
+  改用 `tasklist` 查询进程。
+- 临时脚本固定写 `%TEMP%\dsh-guard-relink.js`，可被符号链接劫持、并发时互相覆盖。
+  改为带 PID + 随机数的唯一文件名，用完即删。
+- 日志注入：路径/异常信息里的换行和控制字符会被压成单行，避免伪造出假的 `[ERR]`/`[OK]` 行。
+- 状态文件残留的 `*.tmp`（写入中途被强杀）在启动时清理。
+- 删除 `index.js` 顶部残留的个人路径注释。
+- 新增 `scripts/bom-test.mjs`：守住 `.ps1` 的 UTF-8 BOM —— PS 5.1 在中文系统上按 GBK
+  读取无 BOM 文件，中文全乱码且不报错，故障感知会静默失效（本次审计中 BOM 被工具链剥掉过三次）。
+
+### 测试
+
+37 → 42 项。新增覆盖：Verify 报"无健康快照"→ fault、纯 ASCII 标记 → fault、
+`GUARD_BACKUP_ROOT_MISSING` → fault、被挡下的模式会补跑、
+Snapshot 不再隐式删除已有快照、Snapshot 落盘验证、BOM 与标记守护。
+
 ## 1.2.0 (2026-12-02) — 可发布化 + 快照清理
 
 把插件从"本机自用"改造成"别人都能装"的自包含插件，并新增快照清理。

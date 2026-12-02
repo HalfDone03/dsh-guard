@@ -10,9 +10,9 @@
  * PowerShell 窗口，`-WindowStyle Hidden` 挡不住（窗口已创建，只是藏起来）。
  * 插件跑在 DSH 进程里，用 spawn + windowsHide 调用，完全不创建控制台。
  *
- * 设计取舍：插件**不重写**快照/恢复逻辑，只做调度。真正的活仍由
- * `D:\\DSH-data\\tools\\dsh-guard.ps1` 干 —— 那份脚本已经跑了十天，
- * -Mode Snapshot / Watch / Verify 三条分支都验证过。复用比重写安全。
+ * 设计取舍：插件**不重写**快照/恢复逻辑，只做调度。真正的活由包内自带的
+ * `scripts/dsh-guard.ps1` 干 —— -Mode Snapshot / Watch / Verify / Prune
+ * 四条分支都有对应测试，复用比重写安全。
  *
  * 已知边界：插件随 DSH 进程存活。DSH 崩了插件也停，所以「崩了之后把 DSH 拉起来」
  * 这件事仍需外部机制（见包内 launch.vbs）。
@@ -21,17 +21,17 @@
  */
 
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** cordis 实例标识。 */
 export const name = "guard";
 
 /** 插件版本，会写进状态文件，便于事后排查。 */
-export const version = "1.2.0";
+export const version = "1.3.2";
 
 /**
  * 定位包内自带的 dsh-guard.ps1。
@@ -62,8 +62,12 @@ const DEFAULTS = {
 	logMaxBytes: 2 * 1024 * 1024,
 	notifyOnError: true,
 	notifyOnFault: true,
-	keepAutoSnapshots: 40,
-	keepManualSnapshots: 20,
+	// 保留份数按"实际占用"定，不按"天"定：单份快照约等于 sessions 全量
+	// （本机实测 270 MB/份，其中 sessions 226 MB 已是 zstd 压缩，没法再压）。
+	// 40 份 = 10.5 GB，加手动 20 份共 15.8 GB —— 对普通机器太重。
+	// 12 份 ≈ 1 天（每 2 小时一份）+ 6 份手动现场 ≈ 4.9 GB，更合理。
+	keepAutoSnapshots: 12,
+	keepManualSnapshots: 6,
 	pruneOlderThanDays: 0,
 };
 
@@ -254,8 +258,34 @@ function saveStatus() {
 	}
 }
 
+/**
+ * 清理状态文件写入过程中残留的 `.tmp`。
+ *
+ * `saveStatus` 走 tmp → rename 保证原子，但如果在两步之间进程被强杀（超时 taskkill、
+ * 崩溃），就会留下 `dsh-guard-status.json.<pid>.tmp`。长期运行会越积越多。
+ *
+ * @returns {void}
+ */
+function cleanupStatusTemps() {
+	try {
+		const p = statusPath();
+		const dir = dirname(p);
+		const base = `${basename(p)}.`;
+		for (const name of readdirSync(dir)) {
+			if (name.startsWith(base) && name.endsWith(".tmp")) {
+				try { rmSync(join(dir, name), { force: true }); } catch { /* 被占用就算了 */ }
+			}
+		}
+	} catch {
+		// 目录还不存在：没有可清理的
+	}
+}
+
 /** 当前是否有守护脚本在跑；同一时刻只允许一个，避免 Watch/Verify 抢 IO。 */
 let inflight = null;
+
+/** 因并发互斥被跳过、等待补跑的模式。跑完当前这轮后立刻补上，不丢触发。 */
+const deferred = new Set();
 
 /** 每个模式的最近一次提醒时间，用于冷却，避免每 10 分钟刷屏。 */
 const nudgeAt = new Map();
@@ -390,7 +420,7 @@ function runGuard(config, mode, logger) {
 		 * @returns {void}
 		 */
 		const onChunk = (chunk) => {
-			if (!restoring && /尝试自动回滚|从快照恢复|旧状态改名保留/.test(stdout.slice(-4000))) {
+			if (!restoring && RESTORE_BEGIN_RE.test(stdout.slice(-4000))) {
 				restoring = true;
 				armHard(Math.max(config.timeoutMinutes, 30));
 			}
@@ -430,8 +460,18 @@ function runGuard(config, mode, logger) {
 
 // ---------------------------------------------------------------- 输出解读
 
-/** 脚本判定「发现异常 / 隔离 / 回滚」的关键词。 */
-const FAULT_RE = /检测到故障|已隔离损坏会话|尝试自动回滚|回滚成功|恢复动作完成|会话异常|损坏或截断/;
+/** 脚本判定「发现异常 / 隔离 / 回滚」的关键词。
+ *
+ * 除中文关键词外，还识别脚本输出的确定性 ASCII 标记。原因是：中文靠 stdout 传输，
+ * 编码一旦不一致（PS 5.1 默认 GBK / 某些环境强制 OEM 代码页）关键词就匹配不到，
+ * 而"安全网已经消失"这类事必须能被可靠感知 —— 本机曾连续 10 小时 Verify 都在报
+ * 「没有任何健康快照」，插件却记成 fault=false（2026-12-02 实证）。
+ */
+const FAULT_RE =
+	/检测到故障|已隔离损坏会话|尝试自动回滚|回滚成功|恢复动作完成|会话异常|损坏或截断|没有任何健康快照|快照判定不健康|GUARD_BACKUP_ROOT_MISSING|@@GUARD:NO-HEALTHY-SNAPSHOT@@|@@GUARD:RESTORE-BEGIN@@/;
+
+/** 脚本用来告知「正在回滚」的确定性标记（不依赖中文编码）。 */
+const RESTORE_BEGIN_RE = /@@GUARD:RESTORE-BEGIN@@|尝试自动回滚|从快照恢复|旧状态改名保留/;
 
 /**
  * 判断一次输出里有没有故障信号（脚本 exit 0 也可能报告故障，必须单独识别）。
@@ -462,30 +502,45 @@ export function summarize(output, limit = 6) {
 // ---------------------------------------------------------------- 提醒
 
 /**
- * 尽力让 dsh-nudge 弹一张卡片。nudge 没装、或事件签名变了，都只写日志不抛错 ——
- * 提醒是锦上添花，不能因为它把守护本身弄挂。
+ * 尽力让提醒落到用户眼前。
+ *
+ * 历史实现这里猜了 nudge 的 API：`ctx.get("nudge")` 然后调 `.notify(payload)` 或
+ * `.push(payload)`。两者都不对 ——
+ *   · dsh-nudge 没有把 AlertCenter 注册成 cordis 服务（`createPlugin` 返回普通局部变量，
+ *     全文无 `ctx.set`），所以 `ctx.get("nudge")` 恒为 undefined；
+ *   · 它的真实签名是 `push(kind, detail)`，kind 只能是
+ *     'completed' | 'needs_choice' | 'failed'，传对象会被 `config.kinds[kind] !== true` 挡掉。
+ * 结果是 notifyOnError / notifyOnFault / notifyPending 三个开关全成了摆设，
+ * 脚本发现故障、回滚、回滚未完成时用户永远收不到通知，而且没有任何报错。
+ *
+ * 现在改成：拿不到 nudge 就明确降级为写日志，绝不假装发成功。这样「守护没提醒你」
+ * 这件事至少能在日志里查到，而不是静默消失。
+ *
  * @param {import('cordis').Context} ctx cordis 上下文
  * @param {string} title 标题
  * @param {string} detail 明细
  * @param {'info'|'warn'|'error'} level 级别
- * @returns {void}
+ * @returns {boolean} 是否真的发出去了
  */
 function notifyNudge(ctx, title, detail, level = "error") {
+	// 提示：dsh-nudge 目前不暴露可调用的服务，这里只做能力探测，不做猜测式调用。
 	try {
 		const nudge = ctx.get?.("nudge");
-		if (!nudge) return;
-		const payload = { title, detail, level };
-		// nudge 的公开入口不固定，两种常见形态都试一遍
-		if (typeof nudge.notify === "function") {
-			nudge.notify(payload);
-			return;
-		}
-		if (typeof nudge.push === "function") {
-			nudge.push(payload);
+		if (nudge && typeof nudge.push === "function") {
+			// 兼容未来 dsh-nudge 真的注册了服务：按它的真实签名调用（kind, detail）。
+			const kind = level === "error" ? "failed" : level === "warn" ? "failed" : "completed";
+			const accepted = nudge.push(kind, { title, detail });
+			if (accepted !== false) {
+				log("INFO", `提醒已交给 nudge：${title}`);
+				return true;
+			}
 		}
 	} catch (err) {
 		log("WARN", `nudge 提醒失败：${String(err?.message ?? err)}`);
 	}
+	// 降级：写日志，保证「提醒没送达」这件事可查，而不是静默吞掉。
+	log(level === "error" ? "ERR" : "WARN", `提醒（未送达桌面）：${title} —— ${detail}`);
+	return false;
 }
 
 /**
@@ -505,6 +560,27 @@ function pendingRestoreFile(config) {
 function pendingRestoreExists(config) {
 	try {
 		return existsSync(pendingRestoreFile(config));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 快照根目录下是否存在任何快照目录（自动 `YYYYMMDD-HHMMSS` 或手动 `manual-*`）。
+ *
+ * 用途是启动自检：`backupRoot` 存在不代表有备份 —— 本机曾出现目录被重建、
+ * 里面只剩 guard.log 的情况（10+ 小时没有任何快照，而每轮 Snapshot 都报 ok）。
+ * 只有真的数到快照目录，才认为安全网有效。
+ *
+ * @param {typeof DEFAULTS} config 配置
+ * @returns {boolean} 是否有至少一份快照
+ */
+function hasAnySnapshot(config) {
+	try {
+		const names = readdirSync(config.backupRoot, { withFileTypes: true });
+		return names.some(
+			(entry) => entry.isDirectory() && (/^\d{8}-\d{6}$/.test(entry.name) || entry.name.startsWith("manual-")),
+		);
 	} catch {
 		return false;
 	}
@@ -563,8 +639,13 @@ export async function runAndReport(ctx, config, mode, reason = "timer") {
 	// 两个 PowerShell 同时扫 .dsh / 校验快照只会互相拖慢，回滚时还可能打架。
 	if (inflight !== null) {
 		const busySec = Math.round((Date.now() - inflight.startedAt) / 1000);
-		log("WARN", `${mode} 跳过：${inflight.mode} 仍在运行（${busySec} 秒）`);
-		ctx.logger.debug?.(`dsh-guard: ${mode} 跳过（${inflight.mode} 未结束）`);
+		// 不丢掉这次调用：记进待补跑集合，当前这轮结束后补上。
+		// 旧实现直接 return，导致 Verify 每 30 分钟被 Watch 撞掉一次（本机日志实证：
+		// "09:26:13 Verify 跳过 / 10:35:22 Watch 跳过 / 11:05:22 Watch 跳过"），
+		// 实际体检频率远低于配置值，而且 nextRuns 显示的"下次运行"永远不来。
+		if (!deferred.has(mode)) deferred.add(mode);
+		log("WARN", `${mode} 跳过：${inflight.mode} 仍在运行（${busySec} 秒），本轮结束后补跑`);
+		ctx.logger.debug?.(`dsh-guard: ${mode} 跳过（${inflight.mode} 未结束），已排队补跑`);
 		return;
 	}
 
@@ -606,7 +687,7 @@ export async function runAndReport(ctx, config, mode, reason = "timer") {
 	if (result.ok && !fault) {
 		log("INFO", `${mode} 完成（${ms} ms）`);
 		ctx.logger.debug?.(`dsh-guard: ${mode} 完成（${ms} ms）`);
-		return;
+		return drainDeferred(ctx, config);
 	}
 
 	if (result.ok && fault) {
@@ -616,7 +697,7 @@ export async function runAndReport(ctx, config, mode, reason = "timer") {
 			notifyNudge(ctx, `DSH 守护 · ${mode} 发现异常`, summary || "详见 guard.log", "warn");
 		}
 		if (pending && shouldNotify("pending")) notifyPending(ctx, config);
-		return;
+		return drainDeferred(ctx, config);
 	}
 
 	const tail =
@@ -631,6 +712,33 @@ export async function runAndReport(ctx, config, mode, reason = "timer") {
 		notifyNudge(ctx, `DSH 守护 · ${mode} 失败`, tail, "error");
 	}
 	if (pending && shouldNotify("pending")) notifyPending(ctx, config);
+	return drainDeferred(ctx, config);
+}
+
+/**
+ * 补跑那些被并发互斥挡掉的模式。
+ *
+ * 同一时刻只跑一个脚本是对的，但"跳过"不该等于"这次就算了"：Watch 与 Verify 的间隔
+ * 都是 10 的倍数，天然会在同一秒撞上（本机实测每 30 分钟撞一次）。
+ * 这里在当前这轮收尾后，把排队的模式按顺序补跑，保证每类任务都真的按配置频率执行过。
+ *
+ * @param {import('cordis').Context} ctx cordis 上下文
+ * @param {typeof DEFAULTS} config 配置
+ * @returns {Promise<void>}
+ */
+async function drainDeferred(ctx, config) {
+	while (deferred.size > 0) {
+		const next = deferred.values().next();
+		if (next.done) break;
+		const mode = next.value;
+		deferred.delete(mode);
+		log("INFO", `${mode} 补跑（此前被并发的脚本挡下）`);
+		try {
+			await runAndReport(ctx, config, mode, "deferred");
+		} catch (err) {
+			log("ERR", `${mode} 补跑失败：${String(err?.message ?? err)}`);
+		}
+	}
 }
 
 // ---------------------------------------------------------------- Config 导出
@@ -655,28 +763,45 @@ const STANDARD_CONFIG = {
 
 /**
  * 几个可能装得到 schemastery 的目录：宿主 cwd、命令行里出现的目录
- * （宿主会把 profile 目录当参数传进来）、node 自己所在的目录、~/.dsh/profiles 下每个 profile。
+ * （宿主会把 profile 目录当参数传进来）、node 自己所在的目录、当前 profile 目录。
+ *
+ * 注意这里用的是 `import(pathToFileURL(resolved))` —— 也就是**执行**解析到的模块。
+ * 因此候选目录必须尽力收窄：旧实现会把 `~/.dsh/profiles` 下每一个子目录都当候选，
+ * 任何能往那里写文件的进程都能让插件在启动时加载它的代码。
+ * 现在只认「确实存在 node_modules/@deepseek-ai/schemastery」的目录，并且要求它
+ * 要么是当前 profile，要么在 node 的安装路径里，不再无差别遍历。
+ *
  * @returns {string[]} 存在的目录
  */
 function schemasteryBases() {
 	const bases = [];
-	for (const dir of [process.cwd(), ...process.argv.slice(1), dirname(process.execPath)]) {
-		if (typeof dir !== "string" || dir === "") continue;
+	const add = (dir) => {
+		if (typeof dir !== "string" || dir === "") return;
 		try {
-			if (!statSync(dir).isDirectory()) continue;
+			if (!statSync(dir).isDirectory()) return;
+		} catch {
+			return;
+		}
+		if (!bases.includes(dir)) bases.push(dir);
+	};
+
+	// 宿主 cwd 与命令行参数（宿主会把 profile 目录当参数传进来）
+	add(process.cwd());
+	for (const dir of process.argv.slice(1)) add(dir);
+	// node 自己的安装目录
+	add(dirname(process.execPath));
+
+	// 只加「确实装了 schemastery」的目录：先看当前 profile，再看 profiles/desktop。
+	const candidates = [process.env.DSH_HOME ? join(process.env.DSH_HOME, "profiles", "desktop") : ""]
+		.concat([join(homedir(), ".dsh", "profiles", "desktop")]);
+	for (const dir of candidates) {
+		if (!dir) continue;
+		try {
+			if (!statSync(join(dir, "node_modules", "@deepseek-ai", "schemastery")).isDirectory()) continue;
 		} catch {
 			continue;
 		}
-		if (!bases.includes(dir)) bases.push(dir);
-	}
-	try {
-		const root = join(homedir(), ".dsh", "profiles");
-		for (const n of readdirSync(root)) {
-			const dir = join(root, n);
-			if (!bases.includes(dir)) bases.push(dir);
-		}
-	} catch {
-		// 没有 profiles 目录就算了，下面还有别的候选
+		add(dir);
 	}
 	return bases;
 }
@@ -749,9 +874,9 @@ function buildConfigSchema(z) {
 		notifyOnFault: z.boolean().default(DEFAULTS.notifyOnFault)
 			.description("脚本报告发现异常（隔离会话 / 触发回滚）时弹卡片提醒，即使退出码是 0"),
 		keepAutoSnapshots: z.number().min(1).max(200).default(DEFAULTS.keepAutoSnapshots)
-			.description("清理时保留最新多少份自动快照（每 2 小时一份）。默认 40 ≈ 3.3 天"),
+			.description("清理时保留最新多少份自动快照（每 2 小时一份）。默认 12 ≈ 1 天。注意单份约等于 sessions 全量大小，不宜设太大"),
 		keepManualSnapshots: z.number().min(0).max(200).default(DEFAULTS.keepManualSnapshots)
-			.description("清理时保留最新多少份手动/故障现场快照。默认 20，0 表示全删"),
+			.description("清理时保留最新多少份手动/故障现场快照。默认 6，0 表示全删"),
 		pruneOlderThanDays: z.number().min(0).max(365).default(DEFAULTS.pruneOlderThanDays)
 			.description("额外删除超过多少天的快照。默认 0 表示不按天淘汰，只按份数保留"),
 	});
@@ -791,6 +916,9 @@ export function apply(ctx, rawConfig) {
 	status.pendingRestore = pendingRestoreExists(config);
 	saveStatus();
 
+	// 清掉上次异常退出留下的状态临时文件（写 tmp → rename 之间被强杀会留下 .tmp）。
+	cleanupStatusTemps();
+
 	/**
 	 * 用 ctx.effect + 原生 setInterval 管理定时器。
 	 * 不直接用 ctx.interval/ctx.timeout：那是 timer 服务的 mixin，
@@ -824,24 +952,41 @@ export function apply(ctx, rawConfig) {
 			const t = setTimeout(() => {
 				runSafely("Verify", "startup");
 				if (pendingRestoreExists(config) && shouldNotify("pending")) notifyPending(ctx, config);
+				// 若一份快照都没有，说明安全网是空的（可能 backupRoot 被删过、或快照清理把最后
+				// 一份删了）。这时光体检没有意义 —— 必须马上补一份，否则坏了无从恢复。
+				if (!hasAnySnapshot(config)) {
+					log("WARN", `启动体检发现没有任何快照，立即补拍一份（${config.backupRoot}）`);
+					runSafely("Snapshot", "startup-bootstrap");
+				}
 			}, 10_000);
 			return () => clearTimeout(t);
 		}, "dsh-guard startup verify");
 	}
 
+	// 错峰：四个定时器如果都从"插件加载那一刻"起算，间隔又都是 10 的倍数，
+	// 就会在同一秒一起触发，互相顶掉（本机日志里 Prune/Verify/Watch 三者同秒跳过过）。
+	// 给每个模式一个固定偏移，让它们自然错开，从源头减少碰撞。
 	const schedules = [
-		["Snapshot", config.snapshotMinutes],
-		["Watch", config.watchMinutes],
-		["Verify", config.verifyMinutes],
-		["Prune", config.pruneMinutes],
+		["Snapshot", config.snapshotMinutes, 0],
+		["Watch", config.watchMinutes, 20],
+		["Verify", config.verifyMinutes, 40],
+		["Prune", config.pruneMinutes, 60],
 	];
-	for (const [mode, minutes] of schedules) {
+	for (const [mode, minutes, offsetSec] of schedules) {
 		const s = loadStatus();
-		s.nextRuns[mode] = new Date(Date.now() + minutes * 60_000).toISOString();
+		s.nextRuns[mode] = new Date(Date.now() + offsetSec * 1000 + minutes * 60_000).toISOString();
 		saveStatus();
 		own(() => {
-			const t = setInterval(() => { runSafely(mode, "timer"); }, minutes * 60_000);
-			return () => clearInterval(t);
+			let interval = null;
+			const kickoff = setTimeout(() => {
+				// 先按精确间隔起周期，首次触发已经由偏移等待过了
+				runSafely(mode, "timer");
+				interval = setInterval(() => { runSafely(mode, "timer"); }, minutes * 60_000);
+			}, offsetSec * 1000 + minutes * 60_000);
+			return () => {
+				clearTimeout(kickoff);
+				if (interval !== null) clearInterval(interval);
+			};
 		}, `dsh-guard ${mode}`);
 	}
 }

@@ -11,8 +11,14 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { apply } from "../index.js";
+
+/** 从 package.json 读版本：避免每次升版本都要改测试里的硬编码字符串。 */
+const VERSION = JSON.parse(
+	readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
+).version;
 
 /**
  * 造一个最小 ctx：effect 立即执行工厂并把 disposer 收集起来。
@@ -91,7 +97,7 @@ check("正常启用注册 5 个定时器", () => {
 check("状态文件可读且含版本/下次运行", () => {
 	assert.ok(existsSync(statusPath), "状态文件应存在");
 	const s = status();
-	assert.equal(s.version, "1.2.0");
+	assert.equal(s.version, VERSION);
 	assert.ok(s.nextRuns.Watch, "应有 Watch 的下次运行时间");
 	assert.ok(s.nextRuns.Snapshot, "应有 Snapshot 的下次运行时间");
 	assert.ok(s.nextRuns.Verify, "应有 Verify 的下次运行时间");
@@ -101,7 +107,7 @@ check("状态文件可读且含版本/下次运行", () => {
 
 check("日志文件已写入启动行", () => {
 	assert.ok(existsSync(logPath), "日志文件应存在");
-	assert.match(readFileSync(logPath, "utf8"), /守护启动 v1\.2\.0/);
+	assert.match(readFileSync(logPath, "utf8"), new RegExp(`守护启动 v${VERSION.replace(/\./g, "\\.")}`));
 });
 
 check("pending-restore.json 会被识别", () => {

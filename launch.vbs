@@ -43,10 +43,27 @@ If guardScript = "" Then
     WScript.Quit 1
 End If
 
-' 检查是否已有 DeepSeek Harness 进程在跑
+' 检查是否已有 DeepSeek Harness 进程在跑。
+'
+' 不能用 AppActivate —— 那是「把窗口切到前台」的 API，副作用是抢焦点；
+' 而且它按窗口标题匹配，误判后会重复拉起一次 -Mode Auto（那会做体检、快照，
+' 甚至触发回滚）。改用 tasklist 查进程，只读、不抢焦点。
+'
+' 进程名是 "DeepSeek Harness"（带空格），实测运行时就是这个名字，
+' 不是 DeepSeekRuntime。带空格的 IMAGENAME 无法用于 /FI 过滤
+' （tasklist 会报 "Invalid query"），所以直接取全量列表再匹配。
 running = False
 On Error Resume Next
-running = shell.AppActivate("DeepSeek Harness")
+Dim exec, outText, procName
+procName = "DeepSeek Harness.exe"
+Set exec = shell.Exec("tasklist /NH")
+If Err.Number = 0 Then
+    outText = exec.StdOut.ReadAll
+    If InStr(1, outText, procName, vbTextCompare) > 0 Then running = True
+Else
+    ' tasklist 拿不到结果时保守处理：当作「可能在跑」，宁可不拉起也不要重复 Auto
+    running = True
+End If
 On Error GoTo 0
 
 If running Then
