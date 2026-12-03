@@ -69,6 +69,43 @@ function runSnapshot(root, dshRoot) {
 	return { status: r.status, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
 }
 
+/** 调用 ps1 的 Restore 模式（隔离：不动真实进程、不装依赖）。 */
+function runRestore(root, dshRoot) {
+	const r = spawnSync("powershell.exe", [
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+		"-File", SCRIPT,
+		"-Mode", "Restore",
+		"-BackupRoot", root,
+		"-DshRoot", dshRoot,
+		"-NoProcessControl", "-NoRestart", "-SkipInstall",
+	], { encoding: "utf8", windowsHide: true });
+	return { status: r.status, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
+}
+
+/** 调用 ps1 的 Verify 模式。 */
+function runVerify(root, dshRoot) {
+	const r = spawnSync("powershell.exe", [
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+		"-File", SCRIPT,
+		"-Mode", "Verify",
+		"-BackupRoot", root,
+		"-DshRoot", dshRoot,
+	], { encoding: "utf8", windowsHide: true });
+	return { status: r.status, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
+}
+
+/** 造一个最小可用的 .dsh。 */
+function makeDsh(marker) {
+	const dsh = mkdtempSync(join(tmpdir(), "dsh-guard-fake-dsh-"));
+	mkdirSync(join(dsh, "storages"), { recursive: true });
+	mkdirSync(join(dsh, "sessions", "s1"), { recursive: true });
+	mkdirSync(join(dsh, "profiles", "desktop"), { recursive: true });
+	writeFileSync(join(dsh, "storages", "workspace.json"), JSON.stringify({ marker }) + "\n", "utf8");
+	writeFileSync(join(dsh, "profiles", "desktop", "package.json"), JSON.stringify({ marker }) + "\n", "utf8");
+	writeFileSync(join(dsh, "sessions", "s1", "session.v4.jsonl.zstd"), ZSTD_MAGIC);
+	return dsh;
+}
+
 /** 统计自动 / 手动快照份数。 */
 function counts(root) {
 	const names = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
@@ -232,6 +269,48 @@ console.log("dsh-guard prune-test");
 		assert.ok(size > 0, "快照目录不应为空");
 	});
 	rmSync(root, { recursive: true, force: true });
+	rmSync(dsh, { recursive: true, force: true });
+}
+
+// ---------- 场景 8：带 INCOMPLETE.txt 的快照绝不能被当成健康快照（回归） ----------
+// robocopy 中途失败会缺文件，但快照自身看着自洽。若判为健康，可能被选来回滚 → 丢数据。
+{
+	const root = mkdtempSync(join(tmpdir(), "dsh-guard-incomplete-"));
+	const dsh = makeDsh("ok");
+	const good = makeSnapshot(root, "20260101-000000", 3600_000);
+	const bad = makeSnapshot(root, "20260102-000000", 3600_000);
+	writeFileSync(join(bad, "INCOMPLETE.txt"), "robocopy sessions 失败（exit 8）\n", "utf8");
+
+	const r = runVerify(root, dsh);
+	check("不完整快照不被判为健康（回归）", () => {
+		assert.ok(r.out.includes("20260101-000000"), "健康快照应被列出");
+		assert.ok(!r.out.includes("20260102-000000"), "带 INCOMPLETE.txt 的快照不应被列出");
+	});
+	rmSync(root, { recursive: true, force: true });
+	rmSync(dsh, { recursive: true, force: true });
+}
+
+// ---------- 场景 9：恢复后 profile 以快照为准（回归） ----------
+// profiles 不在 coveredTop 里，会从旧目录整棵回迁；若快照先写、回迁后写，
+// 刚恢复的 profile 会被旧值覆盖回去（实测：快照 SNAPSHOT → 回滚后 BROKEN）。
+{
+	const dsh = makeDsh("BROKEN");
+	const root = join(dsh, "guard-backup");
+	const snap = join(root, "20260101-000000");
+	mkdirSync(join(snap, "profile"), { recursive: true });
+	mkdirSync(join(snap, "sessions", "s1"), { recursive: true });
+	writeFileSync(join(snap, "workspace.json"), JSON.stringify({ marker: "SNAPSHOT" }) + "\n", "utf8");
+	writeFileSync(join(snap, "profile", "package.json"), JSON.stringify({ marker: "SNAPSHOT" }) + "\n", "utf8");
+	writeFileSync(join(snap, "sessions", "s1", "session.v4.jsonl.zstd"), ZSTD_MAGIC);
+
+	const r = runRestore(root, dsh);
+	check("恢复后 profile 以快照为准，不被旧目录覆盖（回归）", () => {
+		assert.equal(r.status, 0, `exit=${r.status}\n${r.out}`);
+		const profile = JSON.parse(readFileSync(join(dsh, "profiles", "desktop", "package.json"), "utf8"));
+		assert.equal(profile.marker, "SNAPSHOT", "profile 被旧目录覆盖了");
+		const ws = JSON.parse(readFileSync(join(dsh, "storages", "workspace.json"), "utf8"));
+		assert.equal(ws.marker, "SNAPSHOT", "workspace.json 应为快照内容");
+	});
 	rmSync(dsh, { recursive: true, force: true });
 }
 

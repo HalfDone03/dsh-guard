@@ -42,6 +42,12 @@ check("dsh-guard.ps1 以 UTF-8 BOM 开头", () => {
 	assert.equal(raw[2], 0xbf, "缺少 BOM 第三个字节 0xBF");
 });
 
+check("只有一个 BOM，不是双 BOM", () => {
+	// 编辑工具链在"读入含 BOM 的文本再写回"时容易叠加出 EF BB BF EF BB BF。
+	// 双 BOM 下 PS 会把第二个 BOM 当成正文，报 "The assignment expression is not valid"。
+	assert.notEqual(raw[3], 0xef, "文件开头有双 BOM（EF BB BF EF …），PowerShell 会解析失败");
+});
+
 check("文件可按 UTF-8 正常解码", () => {
 	const text = raw.toString("utf8");
 	assert.ok(!text.includes("\uFFFD"), "含 U+FFFD，说明文件不是合法 UTF-8");

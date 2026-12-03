@@ -31,7 +31,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const name = "guard";
 
 /** 插件版本，会写进状态文件，便于事后排查。 */
-export const version = "1.3.2";
+export const version = "1.3.3";
 
 /**
  * 定位包内自带的 dsh-guard.ps1。

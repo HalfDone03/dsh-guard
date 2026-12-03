@@ -380,6 +380,10 @@ function Test-Snapshot {
   $files = @(Get-ChildItem -Recurse -File $Dir -ErrorAction SilentlyContinue)
   if ($files.Count -eq 0) { $result.Reason = '空目录'; return $result }
 
+  # 复制失败或会话数不符时 New-DshSnapshot 会写 INCOMPLETE.txt。
+  # 这种快照看着自洽（JSON 能解析、zstd 魔数正常），但缺数据，绝不能用来回滚。
+  if (Test-Path (Join-Path $Dir 'INCOMPLETE.txt')) { $result.Reason = '不完整（见 INCOMPLETE.txt）'; return $result }
+
   $zero = @($files | Where-Object { $_.Length -eq 0 })
   $result.Zero = $zero.Count
   if (($zero.Count / $files.Count) -gt 0.2) { $result.Reason = "0 字节占比过高（$($zero.Count)/$($files.Count)）"; return $result }
@@ -409,6 +413,18 @@ function Test-Snapshot {
   return $result
 }
 
+# 统一的 robocopy 封装：必须检查退出码。
+#
+# robocopy 的退出码不是「0 才算成功」：0=无变化 1=已复制 2=有额外项 3=1+2
+# 4-7=有不匹配，>=8 才是真失败（有文件没复制过去）。
+# 旧代码一律 robocopy ... | Out-Null，从不检查 $LASTEXITCODE，
+# 于是中途失败时快照会缺文件却仍被判「健康」，甚至被选来回滚（2026-12-03 审查发现）。
+function Invoke-Robocopy {
+  param([string]$Source, [string]$Destination)
+  robocopy $Source $Destination /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  return $LASTEXITCODE
+}
+
 function New-DshSnapshot {
   param([string]$Root = $BackupRoot, [switch]$Manual)
 
@@ -421,10 +437,23 @@ function New-DshSnapshot {
   $wsPath = Join-Path $DshHome 'storages\workspace.json'
   if (Test-Path $wsPath) { Copy-Item $wsPath (Join-Path $dest 'workspace.json') -Force }
 
+  $copyErrors = New-Object System.Collections.ArrayList
+
   $sessSrc = Join-Path $DshHome 'sessions'
-  if (Test-Path $sessSrc) { robocopy $sessSrc (Join-Path $dest 'sessions') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null }
+  if (Test-Path $sessSrc) {
+    $rc = Invoke-Robocopy -Source $sessSrc -Destination (Join-Path $dest 'sessions')
+    if ($rc -ge 8) { [void]$copyErrors.Add("robocopy sessions 失败（exit $rc）") }
+    # 数量核对：robocopy 中途失败会缺文件，但 Test-Snapshot 只看快照自身，发现不了。
+    # 这里直接和源对比，缺一个会话都算快照不完整。
+    $srcCount = @(Get-ChildItem $sessSrc -Recurse -File -Filter 'session.v4.jsonl.zstd' -ErrorAction SilentlyContinue).Count
+    $dstCount = @(Get-ChildItem (Join-Path $dest 'sessions') -Recurse -File -Filter 'session.v4.jsonl.zstd' -ErrorAction SilentlyContinue).Count
+    if ($srcCount -ne $dstCount) { [void]$copyErrors.Add("会话数不符：源 $srcCount / 快照 $dstCount") }
+  }
   $cacheSrc = Join-Path $DshHome 'storages\session_projcache'
-  if (Test-Path $cacheSrc) { robocopy $cacheSrc (Join-Path $dest 'session_projcache') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null }
+  if (Test-Path $cacheSrc) {
+    $rc = Invoke-Robocopy -Source $cacheSrc -Destination (Join-Path $dest 'session_projcache')
+    if ($rc -ge 8) { [void]$copyErrors.Add("robocopy session_projcache 失败（exit $rc）") }
+  }
 
   New-Item -ItemType Directory -Force -Path (Join-Path $dest 'profile') | Out-Null
   foreach ($f in 'cordis.yml', 'cordis.patch.yml', 'package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml') {
@@ -447,6 +476,12 @@ function New-DshSnapshot {
   }
   foreach ($f in Get-ChildItem -Recurse -File $dest -Filter 'session.v4.jsonl.zstd' -ErrorAction SilentlyContinue) {
     if ($f.Length -lt 16 -or -not (Test-ZstdMagic -Path $f.FullName)) { [void]$bad.Add("会话: $($f.FullName)") }
+  }
+  # 不完整标记：Test-Snapshot 见到它直接判不可用，
+  # 保证「复制失败 / 会话数不符」的快照永远不会被当成健康快照选来回滚。
+  if ($copyErrors.Count -gt 0) {
+    $copyErrors | Set-Content -LiteralPath (Join-Path $dest 'INCOMPLETE.txt') -Encoding UTF8
+    foreach ($e in $copyErrors) { Write-Log ("  快照不完整：" + $e) 'ERR'; [void]$bad.Add($e) }
   }
   if ($bad.Count -gt 0) { $bad | Set-Content -LiteralPath (Join-Path $dest 'CORRUPT.txt') -Encoding UTF8 }
 
@@ -854,26 +889,7 @@ function Restore-FromSnapshot {
     Write-Log ("  快照根目录已放回 -> $backupRestored")
   }
 
-  # 3) 复制快照内容
-  foreach ($item in @('sessions', 'session_projcache', 'workspace.json', 'profile')) {
-    $src = Join-Path $SnapshotDir $item
-    if (-not (Test-Path $src)) { continue }
-    if ($item -eq 'profile') {
-      New-Item -ItemType Directory -Force -Path $ProfDir | Out-Null
-      Copy-Item (Join-Path $src '*') $ProfDir -Force -Recurse
-    } elseif ($item -eq 'workspace.json') {
-      New-Item -ItemType Directory -Force -Path (Join-Path $DshHome 'storages') | Out-Null
-      Copy-Item $src (Join-Path $DshHome 'storages\workspace.json') -Force
-    } elseif ($item -eq 'session_projcache') {
-      $dst = Join-Path $DshHome 'storages\session_projcache'
-      New-Item -ItemType Directory -Force -Path $dst | Out-Null
-      robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    } else {
-      robocopy $src (Join-Path $DshHome $item) /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    }
-  }
-
-  # 4) 快照未覆盖的内容整体回迁（凭据、附件、各插件的状态文件…）
+  # 3) 快照未覆盖的内容整体回迁（凭据、附件、各插件的状态文件…）
   #
   # 旧实现用白名单，结果 .env / .credentials.yaml 之外的第三方状态（如 .workbuddy-*.json、
   # 各插件的登录态）全都留在 .dsh.broken-* 里，用户回滚后要手工搬回来。
@@ -914,7 +930,8 @@ function Restore-FromSnapshot {
       if ($coveredStorages -contains $child.Name) { continue }
       $dst = Join-Path $dstStorages $child.Name
       if ($child.PSIsContainer) {
-        robocopy $child.FullName $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        $rc = Invoke-Robocopy -Source $child.FullName -Destination $dst
+        if ($rc -ge 8) { Write-Log (("  回迁失败（robocopy exit {0}）：" -f $rc) + $child.Name) 'ERR'; return $false }
       } else {
         Copy-Item -LiteralPath $child.FullName -Destination $dst -Force
       }
@@ -923,6 +940,32 @@ function Restore-FromSnapshot {
     }
   }
   Write-Log ("  共回迁 {0} 项快照未覆盖的内容" -f $restored)
+  # 4) 复制快照内容（**最后写**，让快照成为最终权威）
+  #
+  # 必须放在「回迁」之后：profiles 目录不在 coveredTop 里，回迁会把旧 profiles 整棵
+  # 拷回来（含 node_modules 和可能已损坏的 package.json）。若先写快照再回迁，
+  # 刚恢复好的 profile 会被旧值覆盖回去，等于没恢复（2026-12-03 实测：
+  # 快照里是 SNAPSHOT，回滚后变成 BROKEN）。现在旧数据先铺底，快照最后覆盖。
+  foreach ($item in @('sessions', 'session_projcache', 'workspace.json', 'profile')) {
+    $src = Join-Path $SnapshotDir $item
+    if (-not (Test-Path $src)) { continue }
+    if ($item -eq 'profile') {
+      New-Item -ItemType Directory -Force -Path $ProfDir | Out-Null
+      Copy-Item (Join-Path $src '*') $ProfDir -Force -Recurse
+    } elseif ($item -eq 'workspace.json') {
+      New-Item -ItemType Directory -Force -Path (Join-Path $DshHome 'storages') | Out-Null
+      Copy-Item $src (Join-Path $DshHome 'storages\workspace.json') -Force
+    } elseif ($item -eq 'session_projcache') {
+      $dst = Join-Path $DshHome 'storages\session_projcache'
+      New-Item -ItemType Directory -Force -Path $dst | Out-Null
+      $rc = Invoke-Robocopy -Source $src -Destination $dst
+      if ($rc -ge 8) { Write-Log ("  恢复失败（robocopy exit $rc）：session_projcache") 'ERR'; return $false }
+    } else {
+      $rc = Invoke-Robocopy -Source $src -Destination (Join-Path $DshHome $item)
+      if ($rc -ge 8) { Write-Log ("  恢复失败（robocopy exit $rc）：$item") 'ERR'; return $false }
+    }
+  }
+
 
   # 5) profile 兜底：清单为空就写最小模板
   $pkgPath = Join-Path $ProfDir 'package.json'
