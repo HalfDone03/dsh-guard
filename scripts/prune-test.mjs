@@ -179,8 +179,10 @@ console.log("dsh-guard prune-test");
 	for (let i = 0; i < 10; i++) makeSnapshot(root, `20260101-00${String(i).padStart(2, "0")}00`, (100 - i) * 3600_000);
 	writeFileSync(join(root, "pending-restore.json"), "{}", "utf8");
 	const r = runPs({ root, keepAuto: 3, keepManual: 0 });
-	check("恢复在途：跳过清理并报错", () => {
-		assert.equal(r.status, 2);
+	check("恢复在途：跳过清理但不记为失败（保护而非错误）", () => {
+		// 退出码必须是 0：恢复在途时跳过清理是预期行为，
+		// 非 0 会让插件把它记成失败并弹错误提醒。
+		assert.equal(r.status, 0, `exit=${r.status}\n${r.out}`);
 		assert.match(r.out, /pending-restore/);
 		assert.equal(counts(root).auto, 10);
 	});

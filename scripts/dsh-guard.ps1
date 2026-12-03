@@ -84,6 +84,26 @@ if (-not $DshRoot) { $DshRoot = Join-Path $env:USERPROFILE '.dsh' }
 $DshHome = $DshRoot
 $ProfDir = Join-Path $DshHome 'profiles\desktop'
 
+# 回收上次回滚中断留下的备份暂存目录。
+#
+# 回滚时会把 guard-backup 先从 .dsh 移出（避免被 Move-Item 连带搬走），完成后放回。
+# 若进程在两步之间被杀，暂存目录会留在 .dsh 的父目录里，大小等于整个备份（可达数 GB）。
+#   · backupRoot 不存在 → 把最新的一份搬回来（数据救命优先）
+#   · backupRoot 已存在 → 只提示，绝不自动删除（那是用户的快照数据）
+try {
+  $stashParent = Split-Path $DshHome -Parent
+  $stashes = @(Get-ChildItem -LiteralPath $stashParent -Directory -Filter '.guard-backup.stash-*' -ErrorAction SilentlyContinue |
+               Sort-Object LastWriteTime -Descending)
+  if ($stashes.Count -gt 0) {
+    if (-not (Test-Path -LiteralPath $BackupRoot)) {
+      Move-Item -LiteralPath $stashes[0].FullName -Destination $BackupRoot -Force
+      Write-Host ('{0} [WARN] 已回收上次中断回滚遗留的备份 -> {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $BackupRoot)
+    } else {
+      Write-Host ('{0} [WARN] 发现遗留备份暂存目录（可能来自中断的回滚），确认无用后可手动删除：{1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), (($stashes | ForEach-Object { $_.FullName }) -join ', '))
+    }
+  }
+} catch { }
+
 # ---------------------------------------------------------------- 基础设施
 
 function Write-Log {
@@ -281,8 +301,19 @@ function Test-DshHealth {
   elseif ((Get-Item $patchPath).Length -eq 0) { [void]$critical.Add("cordis.patch.yml 为 0 字节（配置全丢）") }
 
   # 4) 0 字节比例（排除 node_modules：那里有合法的空文件）
+  #
+  # 同时排除快照根目录：默认它就是 ~/.dsh/guard-backup，里面是 .dsh 的完整副本。
+  # 不排除有两个坏处：每轮健康检查白白 stat 上千个备份文件（本机备份 3 GB 时
+  # Verify 已从 10 秒涨到 25 秒）；而且备份里的健康文件会稀释 0 字节占比，
+  # 真出事时反而更难触发阈值。
   $files = Get-ChildItem -Force -Recurse -File $DshRoot -ErrorAction SilentlyContinue |
            Where-Object { $_.FullName -notmatch '\\node_modules\\' }
+  if ($BackupRoot) {
+    # 用全小写后单参数 StartsWith：双参数重载（string, StringComparison）
+    # 在 PowerShell 里绑定不稳，之前踩过 "Cannot find an overload"。
+    $bakPrefix = ([System.IO.Path]::GetFullPath($BackupRoot).TrimEnd('\', '/') + '\').ToLowerInvariant()
+    $files = $files | Where-Object { -not $_.FullName.ToLowerInvariant().StartsWith($bakPrefix) }
+  }
   $total = @($files).Count
   $zero = @($files | Where-Object { $_.Length -eq 0 })
   $zeroCount = $zero.Count
@@ -510,7 +541,7 @@ function New-DshSnapshot {
 function Get-HealthySnapshots {
   param([string]$Root = $BackupRoot, [int]$MaxScan = 60)
   if (-not (Test-Path $Root)) { return @() }
-  $out = @()
+
   # 必须按时间倒序：按目录名字典序时 manual-* 会排到 2026* 前面，
   # 被误当"最新"回滚（2026-12-02 01:10 事故中差点回滚到 11-13 的 manual 快照）。
   #
@@ -520,18 +551,42 @@ function Get-HealthySnapshots {
   $dirs = @(Get-ChildItem -Directory $Root -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First ([math]::Max(1, $MaxScan)))
+
+  # 校验结果缓存：Test-Snapshot 要对每份快照做全量检查，快照一多 Verify 就慢
+  # （本机 11 份时 25 秒）。快照写完后基本不再变，用「目录 mtime」当失效键即可。
+  # 缓存文件放在 Root 下（是文件不是目录，不会被当成快照）。
+  $cachePath = Join-Path $Root '.snapshot-cache.json'
+  $cache = @{}
+  try {
+    $rawCache = Get-Content -LiteralPath $cachePath -Raw -ErrorAction Stop
+    if ($rawCache) {
+      $parsed = $rawCache | ConvertFrom-Json
+      foreach ($prop in $parsed.PSObject.Properties) {
+        $cache[$prop.Name] = @{ mtime = [string]$prop.Value.mtime; ok = [bool]$prop.Value.ok; sessions = [int]$prop.Value.sessions }
+      }
+    }
+  } catch { $cache = @{} }
+
+  $out = @()
+  $fresh = @{}
   foreach ($d in $dirs) {
-    $t = Test-Snapshot -Dir $d.FullName
-    if ($t.Ok) { $out += [pscustomobject]@{ Dir = $d.FullName; Name = $d.Name; Sessions = $t.Sessions; Time = $d.LastWriteTime } }
+    $key = $d.Name
+    $mt = $d.LastWriteTimeUtc.ToString('o')
+    $entry = $null
+    if ($cache.ContainsKey($key) -and $cache[$key].mtime -eq $mt) { $entry = $cache[$key] }
+    if ($null -eq $entry) {
+      $t = Test-Snapshot -Dir $d.FullName
+      $entry = @{ mtime = $mt; ok = [bool]$t.Ok; sessions = [int]$t.Sessions }
+    }
+    $fresh[$key] = $entry
+    if ($entry.ok) { $out += [pscustomobject]@{ Dir = $d.FullName; Name = $d.Name; Sessions = $entry.sessions; Time = $d.LastWriteTime } }
   }
-  # 返回数组本身，不要用 ,$out 再包一层。
-  #
-  # 踩过的坑：早先为了规避"单元素数组被解包成标量"写成 return ,$out，
-  # 但调用方普遍写 @(Get-HealthySnapshots)，于是变成「@(一个数组)」→
-  # $healthy[0] 拿到的是整个内层数组而不是第一个快照，
-  # 后面 $healthy[0].Time.ToString(...) 直接抛 MethodException。
-  # 正确做法：函数返回普通数组（$out 已用 @() 初始化，PowerShell 传数组时不会解包），
-  # 调用方统一用 @() 兜底标量情况。两边各司其职。
+
+  # 只写回本次扫到的条目，缓存不会无限增长
+  $toWrite = @{}
+  foreach ($k in $fresh.Keys) { $toWrite[$k] = [pscustomobject]$fresh[$k] }
+  try { $toWrite | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $cachePath -Encoding UTF8 } catch { }
+
   return $out
 }
 
@@ -590,8 +645,25 @@ function projectKey(cwd) {
 
 function readHeader(file) {
   const zlib = require('node:zlib');
-  const buf = fs.readFileSync(file);
-  const raw = zlib.zstdDecompressSync(buf).toString('utf8');
+  // 只读文件头部窗口：会话文件可能几十 MB，为拿第一行 JSON 而全量解压
+  // 既慢又吃内存（61 MB 的压缩文件能解出数百 MB）。
+  const WINDOW = 256 * 1024;
+  const fd = fs.openSync(file, 'r');
+  let chunk;
+  try {
+    const buf = Buffer.alloc(WINDOW);
+    const n = fs.readSync(fd, buf, 0, WINDOW, 0);
+    chunk = buf.subarray(0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+  let raw;
+  try {
+    raw = zlib.zstdDecompressSync(chunk).toString('utf8');
+  } catch (e) {
+    // 窗口截断了压缩帧时退回全量解压，保证正确性（只是慢一点）
+    raw = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8');
+  }
   const nl = raw.indexOf('\n');
   return JSON.parse(nl === -1 ? raw : raw.slice(0, nl));
 }
@@ -1233,8 +1305,11 @@ function Prune-Snapshots {
 
   # 安全闸门：恢复在途，别动现场
   if (Test-Path -LiteralPath $script:PendingFile) {
-    Write-Log '存在 pending-restore.json（恢复在途），跳过清理' 'ERR'
-    return $false
+    # 这是「保护」而不是「失败」：恢复在途时本来就不该清理。
+    # 返回 $true 让调用方 exit 0，否则插件会把它记成失败并弹错误提醒，
+    # 用户看到的是"清理失败"，实际是"清理被有意跳过"。
+    Write-Log '存在 pending-restore.json（恢复在途），跳过清理（属正常保护，不是失败）' 'WARN'
+    return $true
   }
 
   $now = Get-Date

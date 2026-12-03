@@ -118,3 +118,6 @@ check("摘要长度受限", () => {
 	const long = Array.from({ length: 50 }, (_, i) => `[ERR] 第 ${i} 行错误`).join("\n");
 	assert.ok(summarize(long, 6).length <= 800);
 });
+
+// 与其它测试脚本保持一致：没有汇总行时，npm test 的输出里看不出它到底跑了几项
+console.log(`\n${passed} 项通过`);
